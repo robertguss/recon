@@ -1,0 +1,23 @@
+[package]
+name = "recon-airlock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dual-view maskkeel-parity PII airlock, outbound host-scoped secret firewall, and SHA-256 compliance receipts for Recon."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+hmac.workspace = true
+indexmap.workspace = true
+recon-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+url.workspace = true

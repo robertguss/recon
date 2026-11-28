@@ -1,0 +1,45 @@
+[package]
+name = "recon-wire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust HTTP/1.1 + HTTP/2 client with exact DNS/TCP/TLS/TTFB/Download waterfalls, X.509 cert inspection, compression decoding, and Twin-Run comparison."
+
+[lints]
+workspace = true
+
+[dependencies]
+brotli.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+recon-airlock.workspace = true
+recon-core.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+indexmap.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde_json.workspace = true
+tokio-rustls.workspace = true
+wiremock.workspace = true
