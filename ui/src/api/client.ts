@@ -1,0 +1,201 @@
+import type {
+  AirlockOutput,
+  RequestSpec,
+  RunRecord,
+  RunSummary,
+  SecretViolation,
+  SemanticDiff,
+  SendResult,
+  TwinApiResponse,
+  WorkspaceSnapshot,
+} from '../types';
+
+export class FirewallBlockedError extends Error {
+  violations: SecretViolation[];
+  constructor(message: string, violations: SecretViolation[]) {
+    super(message);
+    this.name = 'FirewallBlockedError';
+    this.violations = violations;
+  }
+}
+
+function getReconToken(): string {
+  const meta = document.querySelector('meta[name="recon-token"]');
+  return meta?.getAttribute('content') ?? '';
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers ?? {});
+  const token = getReconToken();
+  if (token) {
+    headers.set('X-Recon-Token', token);
+  }
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, { ...init, headers });
+  const text = await res.text();
+  const data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+
+  if (!res.ok) {
+    if (res.status === 403 && data.code === 'E_FIREWALL_BLOCKED') {
+      throw new FirewallBlockedError(
+        String(data.message ?? 'Firewall blocked secret'),
+        (data.violations as SecretViolation[]) ?? []
+      );
+    }
+    throw new Error(String(data.message ?? `HTTP ${res.status}`));
+  }
+  return data as T;
+}
+
+export const reconApi = {
+  workspace: () => apiFetch<WorkspaceSnapshot>('/api/v1/workspace'),
+
+  saveRequest: (request: RequestSpec) =>
+    apiFetch<{ saved: boolean; request: RequestSpec }>('/api/v1/requests/save', {
+      method: 'POST',
+      body: JSON.stringify({ request }),
+    }),
+
+  deleteRequest: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/requests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  send: (
+    request: RequestSpec,
+    env: string,
+    overrideFirewallOnce = false
+  ): Promise<SendResult> =>
+    apiFetch<SendResult>('/api/v1/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        request,
+        env,
+        override_firewall_once: overrideFirewallOnce,
+      }),
+    }),
+
+  twin: (request: RequestSpec, envA: string, envB: string): Promise<TwinApiResponse> =>
+    apiFetch<TwinApiResponse>('/api/v1/twin', {
+      method: 'POST',
+      body: JSON.stringify({ request, env_a: envA, env_b: envB }),
+    }),
+
+  getRun: (id: string) =>
+    apiFetch<{ run: RunRecord; airlock: AirlockOutput; jwts: SendResult['jwts'] }>(
+      `/api/v1/runs/${encodeURIComponent(id)}`
+    ),
+
+  setBaseline: (id: string, isBaseline: boolean) =>
+    apiFetch<{ updated: boolean }>(`/api/v1/runs/${encodeURIComponent(id)}/baseline`, {
+      method: 'POST',
+      body: JSON.stringify({ is_baseline: isBaseline }),
+    }),
+
+  search: (q: string) =>
+    apiFetch<RunSummary[]>(`/api/v1/search?q=${encodeURIComponent(q)}&limit=50`),
+
+  diffRuns: (leftRunId: string, rightRunId: string) =>
+    apiFetch<{ diff: SemanticDiff; left: RunRecord; right: RunRecord }>('/api/v1/diff', {
+      method: 'POST',
+      body: JSON.stringify({ left_run_id: leftRunId, right_run_id: rightRunId }),
+    }),
+
+  addVolatileIgnore: (requestId: string | null, pattern: string) =>
+    apiFetch<{ rule: { id: number; pattern: string } }>('/api/v1/volatile-ignores', {
+      method: 'POST',
+      body: JSON.stringify({ request_id: requestId, pattern }),
+    }),
+
+  removeVolatileIgnore: (id: number) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/volatile-ignores/${id}`, {
+      method: 'DELETE',
+    }),
+
+  importPayload: (payload: string, format = 'auto', save = false) =>
+    apiFetch<{
+      bundle: {
+        detected_format: string;
+        requests: RequestSpec[];
+        environments: unknown[];
+        warnings: string[];
+      };
+    }>('/api/v1/import', {
+      method: 'POST',
+      body: JSON.stringify({ payload, format, save }),
+    }),
+
+  typegen: (jsonText: string, rootName: string, lang: string) =>
+    apiFetch<{ code: string }>('/api/v1/typegen', {
+      method: 'POST',
+      body: JSON.stringify({ json_text: jsonText, root_name: rootName, lang }),
+    }),
+
+  codegen: (request: RequestSpec, env: string, lang: string) =>
+    apiFetch<{ code: string }>('/api/v1/codegen', {
+      method: 'POST',
+      body: JSON.stringify({ request, env, lang }),
+    }),
+
+  jsonpath: (jsonText: string, expr: string) =>
+    apiFetch<{ matches: Array<{ path: string; value: unknown }> }>('/api/v1/jsonpath', {
+      method: 'POST',
+      body: JSON.stringify({ json_text: jsonText, expr }),
+    }),
+
+  verifyLedger: () =>
+    apiFetch<{
+      salt_fingerprint: string;
+      ledger: {
+        total_entries: number;
+        valid: boolean;
+        first_broken_id?: string | null;
+        head_hash: string;
+      };
+    }>('/api/v1/ledger/verify'),
+};
+
+export function connectLiveEvents(onRun: (summary: RunSummary) => void): () => void {
+  let closed = false;
+  let socket: WebSocket | null = null;
+  let retryMs = 500;
+  let timer: number | undefined;
+
+  const connect = () => {
+    if (closed) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    socket = new WebSocket(`${proto}//${window.location.host}/ws`);
+    socket.onopen = () => {
+      retryMs = 500;
+    };
+    socket.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(String(evt.data)) as {
+          type?: string;
+          summary?: RunSummary;
+        };
+        if (msg.type === 'run_recorded' && msg.summary) {
+          onRun(msg.summary);
+        }
+      } catch {
+        // ignore non-JSON frame
+      }
+    };
+    socket.onclose = () => {
+      if (closed) return;
+      timer = window.setTimeout(() => {
+        retryMs = Math.min(retryMs * 2, 8000);
+        connect();
+      }, retryMs);
+    };
+  };
+
+  connect();
+  return () => {
+    closed = true;
+    if (timer !== undefined) window.clearTimeout(timer);
+    socket?.close();
+  };
+}
