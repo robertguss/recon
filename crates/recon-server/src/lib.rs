@@ -1,0 +1,202 @@
+#![forbid(unsafe_code)]
+
+//! Embedded localhost HTTP + WebSocket server exposing the Linear-grade UI, REST API,
+//! and real-time Flight Recorder live feed for human + AI agent sessions.
+
+pub mod error;
+pub mod routes;
+pub mod ws;
+
+use axum::Router;
+use axum::routing::{delete, get, post};
+use recon_airlock::{MaskConfig, MaskEngine};
+use recon_core::Workspace;
+use recon_flight::{FlightQuery, FlightStore};
+use recon_wire::{WireClient, WireClientConfig};
+use rust_embed::Embed;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+pub use error::{Result, ServerError};
+pub use ws::LiveEvent;
+
+/// Compiled UI assets embedded directly into the Rust binary.
+#[derive(Embed)]
+#[folder = "../../ui/dist"]
+pub struct UiAssets;
+
+/// Shared server state cloned cheaply across Axum request handlers.
+#[derive(Clone)]
+pub struct ServerState {
+    /// Absolute workspace root.
+    pub workspace_root: PathBuf,
+    /// Shared Flight Recorder DB handle.
+    pub flight: FlightStore,
+    /// Wire client.
+    pub wire: WireClient,
+    /// `maskkeel`-compatible masking engine.
+    pub mask_engine: MaskEngine,
+    /// Loaded `mask.toml` rules.
+    pub mask_config: MaskConfig,
+    /// Random per-launch CSRF token protecting mutating `/api/v1/*` calls.
+    pub session_token: String,
+    /// Broadcast channel streaming live runs to WebSocket clients.
+    pub events_tx: broadcast::Sender<LiveEvent>,
+    /// Bound socket address.
+    listen_addr: Arc<SocketAddr>,
+}
+
+impl ServerState {
+    /// Actual bound loopback address (`127.0.0.1:<port>`).
+    #[must_use]
+    pub fn listen_addr(&self) -> SocketAddr {
+        *self.listen_addr
+    }
+}
+
+/// Handle to a running `recon-server` instance.
+pub struct RunningServer {
+    /// Bound loopback socket address.
+    pub addr: SocketAddr,
+    /// Per-session CSRF token injected into `index.html`.
+    pub session_token: String,
+    /// Background server + WAL watcher task handle.
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// Starts the localhost HTTP + WebSocket server on `bind_addr` (e.g. `127.0.0.1:0`).
+pub async fn start_server(
+    bind_addr: SocketAddr,
+    workspace_root: PathBuf,
+    salt: &str,
+) -> Result<RunningServer> {
+    let ws = Workspace::load(&workspace_root)?;
+    let flight = FlightStore::open(ws.flight_db_path())?;
+    let mask_config = ws
+        .config
+        .mask_config
+        .as_ref()
+        .map(|rel| workspace_root.join(rel))
+        .filter(|p| p.exists())
+        .and_then(|p| MaskConfig::load(&p).ok())
+        .unwrap_or_default();
+    let mask_engine = MaskEngine::new(
+        salt,
+        mask_config.email_domain.as_deref(),
+        mask_config.date_shift_days.unwrap_or(30),
+    );
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| ServerError::Bind {
+            addr: bind_addr.to_string(),
+            source: e,
+        })?;
+    let actual_addr = listener.local_addr().map_err(|e| ServerError::Bind {
+        addr: bind_addr.to_string(),
+        source: e,
+    })?;
+
+    let session_token = Uuid::new_v4().simple().to_string();
+    let (events_tx, _) = broadcast::channel::<LiveEvent>(128);
+
+    let state = ServerState {
+        workspace_root,
+        flight: flight.clone(),
+        wire: WireClient::new(WireClientConfig::default()),
+        mask_engine,
+        mask_config,
+        session_token: session_token.clone(),
+        events_tx: events_tx.clone(),
+        listen_addr: Arc::new(actual_addr),
+    };
+
+    // Lightweight cross-process WAL tailer so external `recon mcp` / `recon send` calls
+    // stream live into any connected WebSocket UI automatically.
+    let mut last_seq = flight.latest_seq().await.unwrap_or(0);
+    let watcher_flight = flight.clone();
+    let watcher_tx = events_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(350));
+        loop {
+            interval.tick().await;
+            if let Ok(cur_seq) = watcher_flight.latest_seq().await
+                && cur_seq > last_seq
+            {
+                if let Ok(recent) = watcher_flight
+                    .list_runs(FlightQuery {
+                        limit: 10,
+                        ..FlightQuery::default()
+                    })
+                    .await
+                {
+                    for s in recent.into_iter().rev() {
+                        if s.seq > last_seq {
+                            let _ = watcher_tx.send(LiveEvent::RunRecorded {
+                                summary: Box::new(s),
+                            });
+                        }
+                    }
+                }
+                last_seq = cur_seq;
+            }
+        }
+    });
+
+    let router = build_router(state);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    Ok(RunningServer {
+        addr: actual_addr,
+        session_token,
+        task,
+    })
+}
+
+/// Builds the Axum router (reusable by tests via `tower` or loopback server).
+pub fn build_router(state: ServerState) -> Router {
+    Router::new()
+        .route("/api/v1/workspace", get(routes::get_workspace))
+        .route("/api/v1/requests/save", post(routes::save_request))
+        .route("/api/v1/requests/{id}", delete(routes::delete_request))
+        .route("/api/v1/environments/save", post(routes::save_environment))
+        .route("/api/v1/send", post(routes::send_request))
+        .route("/api/v1/twin", post(routes::twin_run))
+        .route("/api/v1/runs", get(routes::list_runs))
+        .route("/api/v1/runs/{id}", get(routes::get_run))
+        .route("/api/v1/runs/{id}/airlock", get(routes::get_run_airlock))
+        .route("/api/v1/runs/{id}/baseline", post(routes::set_baseline))
+        .route("/api/v1/search", get(routes::search_runs))
+        .route("/api/v1/diff", post(routes::diff_runs))
+        .route(
+            "/api/v1/volatile-ignores",
+            get(routes::list_volatile_ignores).post(routes::add_volatile_ignore),
+        )
+        .route(
+            "/api/v1/volatile-ignores/{id}",
+            delete(routes::delete_volatile_ignore),
+        )
+        .route("/api/v1/import", post(routes::import_collection))
+        .route("/api/v1/typegen", post(routes::typegen_handler))
+        .route("/api/v1/codegen", post(routes::codegen_handler))
+        .route("/api/v1/jsonpath", post(routes::jsonpath_handler))
+        .route(
+            "/api/v1/airlock/preview",
+            post(routes::airlock_preview_handler),
+        )
+        .route("/api/v1/ledger/verify", get(routes::verify_ledger))
+        .route("/_sandbox/{env}/v1/students", get(routes::sandbox_students))
+        .route(
+            "/_sandbox/local/v1/enrollments",
+            post(routes::sandbox_create_enrollment),
+        )
+        .route("/ws", get(ws::ws_handler))
+        .fallback(routes::static_handler)
+        .with_state(state)
+}

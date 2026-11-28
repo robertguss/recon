@@ -1,0 +1,37 @@
+[package]
+name = "recon-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Single-binary CLI for Recon: unlimited CI runner, semantic diffing, PII Airlock, MCP agent bridge, and embedded Linear-grade UI."
+
+[[bin]]
+name = "recon"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+indexmap.workspace = true
+owo-colors.workspace = true
+recon-airlock.workspace = true
+recon-core.workspace = true
+recon-flight.workspace = true
+recon-mcp.workspace = true
+recon-server.workspace = true
+recon-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
