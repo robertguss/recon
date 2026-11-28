@@ -1,0 +1,29 @@
+[package]
+name = "recon-scan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Code-aware multi-language route, DTO, and API spec scanner for Recon using Tree-sitter and structured parsers."
+
+[lints]
+workspace = true
+
+[dependencies]
+ignore.workspace = true
+recon-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-elixir.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-ruby.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

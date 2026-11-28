@@ -8,6 +8,7 @@ use url::Url;
 /// Supported directives inside `#` or `//` comment lines above each request:
 /// - `# @name <Display Name>`
 /// - `# @folder <Folder/Subfolder>`
+/// - `# @handler <rel/path.rs:123>`
 /// - `# @assert status == 200` | `status in 200..299` | `header <name> exists` | `header <name> == <val>` | `jsonpath $.a == b` | `jsonpath $.a exists` | `latency < 500ms` | `body contains <str>`
 /// - `# @taint-scope <host-pattern>`
 /// - `# @timeout <ms>`
@@ -83,6 +84,7 @@ fn parse_block(
     let mut name: Option<String> = None;
     let mut heading_name: Option<String> = None;
     let mut folder: Option<String> = None;
+    let mut handler_location: Option<String> = None;
     let mut assertions: Vec<AssertionSpec> = Vec::new();
     let mut taint_scopes: Vec<String> = Vec::new();
     let mut timeout_ms: u64 = 15_000;
@@ -111,6 +113,11 @@ fn parse_block(
                 name = Some(rest.trim().to_string());
             } else if let Some(rest) = body.strip_prefix("@folder ") {
                 folder = Some(rest.trim().to_string());
+            } else if let Some(rest) = body.strip_prefix("@handler ") {
+                let loc = rest.trim();
+                if !loc.is_empty() {
+                    handler_location = Some(loc.to_string());
+                }
             } else if let Some(rest) = body.strip_prefix("@taint-scope ") {
                 for host in rest.split(',').map(str::trim).filter(|h| !h.is_empty()) {
                     taint_scopes.push(host.to_string());
@@ -199,6 +206,7 @@ fn parse_block(
         id,
         name: display_name,
         folder,
+        handler_location,
         source_file: source_file.map(ToString::to_string),
         method,
         url: base_url,
@@ -225,6 +233,9 @@ pub fn serialize_http_file(requests: &[RequestSpec]) -> String {
         out.push_str(&format!("# @name {}\n", req.name));
         if let Some(folder) = &req.folder {
             out.push_str(&format!("# @folder {folder}\n"));
+        }
+        if let Some(handler) = &req.handler_location {
+            out.push_str(&format!("# @handler {handler}\n"));
         }
         for scope in &req.taint_scopes {
             out.push_str(&format!("# @taint-scope {scope}\n"));
@@ -495,6 +506,7 @@ mod tests {
         let sample = r#"### List Students
 # @name List Students
 # @folder SIS
+# @handler crates/recon-server/src/routes.rs:863
 # @taint-scope api.example.edu
 # @assert status == 200
 # @assert jsonpath $.count exists
@@ -517,6 +529,10 @@ Content-Type: application/json
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name, "List Students");
         assert_eq!(parsed[0].folder.as_deref(), Some("SIS"));
+        assert_eq!(
+            parsed[0].handler_location.as_deref(),
+            Some("crates/recon-server/src/routes.rs:863")
+        );
         assert_eq!(parsed[0].taint_scopes, vec!["api.example.edu"]);
         assert_eq!(parsed[0].query.len(), 1);
         assert_eq!(parsed[0].query[0].key, "limit");

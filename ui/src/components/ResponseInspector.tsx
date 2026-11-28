@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, KeyRound, ShieldCheck, Star, XCircle } from 'lucide-react';
+import { Bug, CheckCircle2, KeyRound, ShieldCheck, Star, XCircle } from 'lucide-react';
 import { reconApi } from '../api/client';
 import type {
   AirlockOutput,
@@ -8,17 +8,19 @@ import type {
   RequestSpec,
   RunRecord,
   SemanticDiff,
+  ThreeWayDriftReport,
   TwinApiResponse,
 } from '../types';
 import { formatBytes, formatPrettyJson, statusColorVar } from '../utils';
 import { AirlockView } from './AirlockView';
 import { CodeEditor } from './CodeEditor';
 import { DataTableView } from './DataTableView';
+import { DriftAndContractView } from './DriftAndContractView';
 import { SemanticDiffView } from './SemanticDiffView';
 import { TypeAndCodeGenView } from './TypeAndCodeGenView';
 import { WaterfallView } from './WaterfallView';
 
-export type ResponseTab = 'pretty' | 'table' | 'diff' | 'waterfall' | 'airlock' | 'types';
+export type ResponseTab = 'pretty' | 'table' | 'diff' | 'drift' | 'waterfall' | 'airlock' | 'types';
 
 interface ResponseInspectorProps {
   run: RunRecord | null;
@@ -26,12 +28,17 @@ interface ResponseInspectorProps {
   redirects: RedirectHop[];
   diffVsPrev: { against_run_id: string; against_label: string; diff: SemanticDiff } | null;
   twinResult: TwinApiResponse | null;
+  drift: ThreeWayDriftReport | null;
   jwts: DecodedJwt[];
   activeTab: ResponseTab;
   onTabChange: (tab: ResponseTab) => void;
   demoBlur: boolean;
   request: RequestSpec;
   activeEnv: string;
+  workspaceRoot: string;
+  editorUriTemplate: string;
+  onRefreshDrift: () => Promise<void>;
+  onOpenCapsule: () => void;
   onToggleBaseline: (runId: string, flag: boolean) => void;
   onIgnoreVolatile: (pattern: string) => void;
 }
@@ -42,12 +49,17 @@ export function ResponseInspector({
   redirects,
   diffVsPrev,
   twinResult,
+  drift,
   jwts,
   activeTab,
   onTabChange,
   demoBlur,
   request,
   activeEnv,
+  workspaceRoot,
+  editorUriTemplate,
+  onRefreshDrift,
+  onOpenCapsule,
   onToggleBaseline,
   onIgnoreVolatile,
 }: ResponseInspectorProps) {
@@ -88,7 +100,7 @@ export function ResponseInspector({
     };
   }, [jsonPathExpr, visibleBodyRaw]);
 
-  if (!run && !twinResult) {
+  if (!run && !twinResult && activeTab !== 'drift') {
     return (
       <section
         className="flex h-full flex-col items-center justify-center p-8 text-center"
@@ -104,6 +116,8 @@ export function ResponseInspector({
       </section>
     );
   }
+
+  const driftTotal = (drift?.breaking_count ?? 0) + (drift?.rename_count ?? 0);
 
   const effectiveDiff = twinResult
     ? twinResult.twin.diff
@@ -166,20 +180,36 @@ export function ResponseInspector({
           )}
 
           {run && (
-            <button
-              type="button"
-              onClick={() => onToggleBaseline(run.id, !run.is_baseline)}
-              className="flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] cursor-pointer"
-              style={{
-                background: run.is_baseline ? 'var(--warning-soft)' : 'var(--bg-surface)',
-                borderColor: run.is_baseline ? 'var(--warning)' : 'var(--border-subtle)',
-                color: run.is_baseline ? 'var(--warning)' : 'var(--text-secondary)',
-              }}
-              title="Pin this response as golden baseline for semantic diffing"
-            >
-              <Star className="h-3 w-3" />
-              <span>{run.is_baseline ? 'Baseline' : 'Pin Baseline'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onOpenCapsule}
+                className="flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] cursor-pointer hover:opacity-90"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--airlock)',
+                }}
+                title="Export Zero-PII Bug Report Capsule or Reproduce & Diff"
+              >
+                <Bug className="h-3 w-3" />
+                <span>Bug Capsule</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onToggleBaseline(run.id, !run.is_baseline)}
+                className="flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] cursor-pointer"
+                style={{
+                  background: run.is_baseline ? 'var(--warning-soft)' : 'var(--bg-surface)',
+                  borderColor: run.is_baseline ? 'var(--warning)' : 'var(--border-subtle)',
+                  color: run.is_baseline ? 'var(--warning)' : 'var(--text-secondary)',
+                }}
+                title="Pin this response as golden baseline for semantic diffing"
+              >
+                <Star className="h-3 w-3" />
+                <span>{run.is_baseline ? 'Baseline' : 'Pin Baseline'}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -261,6 +291,7 @@ export function ResponseInspector({
                 ? `Diff (${effectiveDiff.body_changes.length + effectiveDiff.header_changes.length})`
                 : 'Diff',
             ],
+            ['drift', driftTotal > 0 ? `Drift & ODCS (${driftTotal})` : 'Drift & ODCS'],
             ['waterfall', 'Waterfall'],
             ['airlock', 'AI Airlock'],
             ['types', 'Types & Code'],
@@ -299,12 +330,23 @@ export function ResponseInspector({
             onIgnoreVolatile={onIgnoreVolatile}
           />
         )}
-        {activeTab === 'waterfall' && (
-          <WaterfallView
-            waterfall={twinResult ? twinResult.twin.left.waterfall : run!.waterfall}
-            tls={twinResult ? twinResult.twin.left.tls : run?.tls}
-            redirects={redirects}
+        {activeTab === 'drift' && (
+          <DriftAndContractView
+            drift={drift}
+            activeRun={run}
+            workspaceRoot={workspaceRoot}
+            editorUriTemplate={editorUriTemplate}
+            onRefreshDrift={onRefreshDrift}
           />
+        )}
+        {activeTab === 'waterfall' && (
+          (twinResult || run) ? (
+            <WaterfallView
+              waterfall={twinResult ? twinResult.twin.left.waterfall : run!.waterfall}
+              tls={twinResult ? twinResult.twin.left.tls : run?.tls}
+              redirects={redirects}
+            />
+          ) : null
         )}
         {activeTab === 'airlock' && airlock && <AirlockView airlock={airlock} />}
         {activeTab === 'types' && (

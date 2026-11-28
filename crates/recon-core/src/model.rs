@@ -232,6 +232,9 @@ pub struct RequestSpec {
     /// Optional sidebar folder (`# @folder ...` or subdirectory).
     #[serde(default)]
     pub folder: Option<String>,
+    /// Optional source code handler location (`# @handler file:line`).
+    #[serde(default)]
+    pub handler_location: Option<String>,
     /// Relative `.http` source file path inside the workspace, if persisted.
     #[serde(default)]
     pub source_file: Option<String>,
@@ -275,6 +278,7 @@ impl Default for RequestSpec {
             id: "untitled".to_string(),
             name: "Untitled Request".to_string(),
             folder: None,
+            handler_location: None,
             source_file: None,
             method: HttpMethod::Get,
             url: String::new(),
@@ -491,6 +495,9 @@ pub struct WorkspaceConfig {
     /// Default volatile JSONPaths excluded from semantic diffs.
     #[serde(default = "default_volatile_paths")]
     pub volatile_paths: Vec<String>,
+    /// URI template used by Jump-to-Handler links (`vscode://file/{path}:{line}`, etc.).
+    #[serde(default = "default_editor_uri_template")]
+    pub editor_uri_template: String,
     /// Human <-> Agent MCP safety policy.
     #[serde(default)]
     pub agent_policy: AgentPolicy,
@@ -515,6 +522,10 @@ fn default_flight_db() -> String {
     ".recon/flight.db".to_string()
 }
 
+fn default_editor_uri_template() -> String {
+    "vscode://file/{path}:{line}".to_string()
+}
+
 fn default_volatile_paths() -> Vec<String> {
     vec![
         "$.request_id".to_string(),
@@ -533,6 +544,7 @@ impl Default for WorkspaceConfig {
             mask_config: Some("mask.toml".to_string()),
             flight_db: default_flight_db(),
             volatile_paths: default_volatile_paths(),
+            editor_uri_template: default_editor_uri_template(),
             agent_policy: AgentPolicy::default(),
             environments: BTreeMap::new(),
         }

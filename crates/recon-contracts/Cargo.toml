@@ -1,0 +1,31 @@
+[package]
+name = "recon-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ODCS v3.2.0 contracts, Three-Way Drift Radar, and Tamper-Evident Zero-PII Bug Report Capsules for Recon."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+indexmap.workspace = true
+recon-airlock.workspace = true
+recon-core.workspace = true
+recon-flight.workspace = true
+recon-scan.workspace = true
+recon-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+wiremock.workspace = true

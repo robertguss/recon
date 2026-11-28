@@ -1,5 +1,21 @@
-import { Activity, Bot, Folder, Plus, Search, ShieldAlert, ShieldCheck, Terminal, User } from 'lucide-react';
-import type { RequestSpec, RunSummary } from '../types';
+import { useState } from 'react';
+import {
+  Activity,
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Folder,
+  FolderSync,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+  User,
+} from 'lucide-react';
+import type { DiscoveredRoute, RequestSpec, RunSummary } from '../types';
 import { methodColorVar, statusColorVar } from '../utils';
 
 interface SidebarProps {
@@ -7,6 +23,10 @@ interface SidebarProps {
   activeRequestId: string;
   onSelectRequest: (req: RequestSpec) => void;
   onNewRequest: () => void;
+  codeRoutes: DiscoveredRoute[];
+  scanning: boolean;
+  onScanRepo: (sync: boolean) => void;
+  onSelectCodeRoute: (route: DiscoveredRoute) => void;
   runs: RunSummary[];
   activeRunId?: string;
   onSelectRun: (runId: string) => void;
@@ -18,12 +38,17 @@ export function Sidebar({
   activeRequestId,
   onSelectRequest,
   onNewRequest,
+  codeRoutes,
+  scanning,
+  onScanRepo,
+  onSelectCodeRoute,
   runs,
   activeRunId,
   onSelectRun,
   onOpenSearch,
 }: SidebarProps) {
   const grouped = groupRequests(requests);
+  const [codeExpanded, setCodeExpanded] = useState(true);
 
   return (
     <aside
@@ -86,8 +111,92 @@ export function Sidebar({
         ))}
       </div>
 
+      {/* Discovered Code Routes */}
+      <div className="border-t flex flex-col max-h-[30%]" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div
+          className="flex items-center justify-between px-3 py-1.5 border-b"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <button
+            type="button"
+            onClick={() => setCodeExpanded((v) => !v)}
+            className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {codeExpanded ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronRight className="h-3 w-3" />
+            )}
+            <Code2 className="h-3 w-3" style={{ color: 'var(--accent)' }} />
+            <span>Code Routes ({codeRoutes.length})</span>
+          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => onScanRepo(false)}
+              disabled={scanning}
+              className="rounded p-1 hover:opacity-90 cursor-pointer disabled:opacity-50"
+              style={{ color: 'var(--text-secondary)', background: 'var(--bg-hover)' }}
+              title="Scan codebase routes & DTOs"
+            >
+              <RefreshCw className={`h-3 w-3 ${scanning ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => onScanRepo(true)}
+              disabled={scanning}
+              className="rounded p-1 hover:opacity-90 cursor-pointer disabled:opacity-50"
+              style={{ color: 'var(--airlock)', background: 'var(--bg-hover)' }}
+              title="Sync code routes into .http collections (# @handler)"
+            >
+              <FolderSync className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {codeExpanded && (
+          <div className="flex-1 overflow-y-auto px-1.5 py-1 space-y-0.5">
+            {codeRoutes.length === 0 ? (
+              <div className="px-2 py-2.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Click refresh to scan repo handlers &amp; schemas.
+              </div>
+            ) : (
+              codeRoutes.slice(0, 60).map((route) => (
+                <button
+                  key={route.id}
+                  type="button"
+                  onClick={() => onSelectCodeRoute(route)}
+                  className="flex w-full items-center justify-between gap-1.5 rounded px-2 py-1 text-left transition-colors cursor-pointer hover:opacity-95"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title={`${route.location.file}:${route.location.line} (${route.framework})`}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className="mono w-10 shrink-0 text-[10px] font-semibold"
+                      style={{ color: methodColorVar(route.method) }}
+                    >
+                      {route.method}
+                    </span>
+                    <span className="mono truncate text-[11.5px]" style={{ color: 'var(--text-primary)' }}>
+                      {route.path}
+                    </span>
+                  </div>
+                  <span
+                    className="mono rounded px-1 py-0.2 text-[9.5px] shrink-0"
+                    style={{ background: 'var(--bg-hover)', color: 'var(--text-muted)' }}
+                  >
+                    {route.framework}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Live Flight Recorder Feed */}
-      <div className="border-t flex flex-col max-h-[44%]" style={{ borderColor: 'var(--border-subtle)' }}>
+      <div className="border-t flex flex-col max-h-[34%]" style={{ borderColor: 'var(--border-subtle)' }}>
         <div
           className="flex items-center justify-between px-3 py-2 border-b"
           style={{ borderColor: 'var(--border-subtle)' }}

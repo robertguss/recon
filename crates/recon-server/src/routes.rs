@@ -11,6 +11,11 @@ use indexmap::IndexMap;
 use recon_airlock::{
     AirlockError, inspect_outbound, override_once, scrub_response_for_ai, scrub_text_secrets,
 };
+use recon_contracts::{
+    BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
+    render_capsule_markdown, replay_capsule, serialize_odcs_yaml, validate_json_against_odcs,
+    verify_capsule,
+};
 use recon_core::codegen::{CodeGenLang, generate_code};
 use recon_core::diff::compute_semantic_diff;
 use recon_core::http_file::serialize_http_file;
@@ -20,9 +25,13 @@ use recon_core::jwt::find_and_decode_jwts;
 use recon_core::typegen::{TypeGenLang, generate_types};
 use recon_core::{EnvValue, HeaderEntry, RequestSpec, Workspace, template};
 use recon_flight::{ActorKind, FlightQuery, NewRunRecord, RunRecord, RunSummary};
+use recon_scan::{
+    ScanReport, SourceLocation, paths_match, scan_repository, sync_scan_to_workspace,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
 
@@ -137,6 +146,7 @@ pub async fn get_workspace(State(state): State<ServerState>) -> ApiResult<Value>
         "root": ws.root.display().to_string(),
         "default_env": ws.config.default_env,
         "volatile_paths": ws.config.volatile_paths,
+        "editor_uri_template": ws.config.editor_uri_template,
         "agent_policy": ws.config.agent_policy,
         "environments": env_views,
         "requests": ws.requests,
@@ -855,6 +865,319 @@ pub async fn verify_ledger(State(state): State<ServerState>) -> ApiResult<Value>
         "ledger": verification,
         "salt_fingerprint": state.mask_engine.salt_fingerprint(),
     })))
+}
+
+#[derive(Deserialize)]
+pub struct ScanBody {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub sync: bool,
+}
+
+pub async fn scan_codebase_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ScanBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let target = resolve_scan_root(&state.workspace_root, payload.path.as_deref());
+    let report = tokio::task::spawn_blocking(move || scan_repository(&target))
+        .await
+        .map_err(|e| ApiError::Internal(format!("scan join error: {e}")))?
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let sync = if payload.sync {
+        let ws = Workspace::load(&state.workspace_root)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        Some(
+            sync_scan_to_workspace(&ws, &report, true)
+                .map_err(|e| ApiError::Internal(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    cache_scan(&state, &report);
+
+    Ok(Json(json!({
+        "scan": report,
+        "sync": sync,
+    })))
+}
+
+pub async fn list_code_routes_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let scan = get_or_scan_repo(&state).await?;
+    Ok(Json(json!({ "scan": scan })))
+}
+
+pub async fn get_drift_report_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let scan = get_or_scan_repo(&state).await?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let runs = load_recent_full_runs(&state, 40).await?;
+    let report = compute_three_way_drift(Some(&scan), &ws, &runs);
+    Ok(Json(json!({ "drift": report })))
+}
+
+#[derive(Deserialize)]
+pub struct InferContractBody {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub json_text: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn infer_contract_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<InferContractBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let (raw_json, inferred_name, route_hint) = if let Some(run_id) = &payload.run_id {
+        let rec = state
+            .flight
+            .get_run(run_id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}` not found")))?;
+        (
+            rec.res_body,
+            payload.name.unwrap_or(rec.request_name),
+            Some(rec.url),
+        )
+    } else if let Some(txt) = payload.json_text {
+        (
+            txt,
+            payload.name.unwrap_or_else(|| "api_contract".to_string()),
+            None,
+        )
+    } else {
+        return Err(ApiError::BadRequest(
+            "provide either `run_id` or `json_text`".to_string(),
+        ));
+    };
+
+    let val: Value = serde_json::from_str(&raw_json)
+        .map_err(|e| ApiError::BadRequest(format!("response is not valid JSON: {e}")))?;
+    let document = infer_odcs_from_samples(
+        &inferred_name,
+        route_hint.as_deref(),
+        std::slice::from_ref(&val),
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let yaml = serialize_odcs_yaml(&document).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    Ok(Json(json!({
+        "document": document,
+        "yaml": yaml,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CheckContractBody {
+    pub yaml: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub json_text: Option<String>,
+}
+
+pub async fn check_contract_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<CheckContractBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let doc = parse_odcs_yaml(&payload.yaml).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let raw_json = if let Some(run_id) = &payload.run_id {
+        let rec = state
+            .flight
+            .get_run(run_id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("run `{run_id}` not found")))?;
+        rec.res_body
+    } else if let Some(txt) = payload.json_text {
+        txt
+    } else {
+        return Err(ApiError::BadRequest(
+            "provide either `run_id` or `json_text`".to_string(),
+        ));
+    };
+
+    let val: Value = serde_json::from_str(&raw_json)
+        .map_err(|e| ApiError::BadRequest(format!("response is not valid JSON: {e}")))?;
+    let report = validate_json_against_odcs(&val, &doc);
+    Ok(Json(json!({ "report": report })))
+}
+
+#[derive(Deserialize)]
+pub struct ExportCapsuleBody {
+    pub run_id: String,
+}
+
+pub async fn export_capsule_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ExportCapsuleBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let rec = state
+        .flight
+        .get_run(&payload.run_id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("run `{}` not found", payload.run_id)))?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let cached_scan = read_cached_scan(&state);
+    let handler_loc = ws
+        .find_request(&rec.request_id)
+        .and_then(|r| r.handler_location.as_deref())
+        .and_then(SourceLocation::parse_handler_tag)
+        .or_else(|| {
+            cached_scan.as_ref().and_then(|scan| {
+                scan.routes
+                    .iter()
+                    .find(|r| r.method.as_str() == rec.method && paths_match(&rec.url, &r.path))
+                    .map(|r| r.location.clone())
+            })
+        });
+
+    let runs = load_recent_full_runs(&state, 20).await?;
+    let drift = compute_three_way_drift(cached_scan.as_ref(), &ws, &runs);
+    let matching_drifts = drift
+        .field_drifts
+        .into_iter()
+        .filter(|d| d.endpoint == rec.request_name)
+        .collect();
+
+    let capsule = export_capsule(
+        &rec,
+        &ws.config.name,
+        handler_loc,
+        matching_drifts,
+        &state.mask_engine,
+        &state.mask_config,
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let verification = verify_capsule(&capsule);
+    let markdown = render_capsule_markdown(&capsule);
+
+    Ok(Json(json!({
+        "capsule": capsule,
+        "verification": verification,
+        "markdown": markdown,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct VerifyCapsuleBody {
+    pub capsule: BugCapsule,
+}
+
+pub async fn verify_capsule_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<VerifyCapsuleBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let verification = verify_capsule(&payload.capsule);
+    Ok(Json(json!({ "verification": verification })))
+}
+
+#[derive(Deserialize)]
+pub struct ReproduceCapsuleBody {
+    pub capsule: BugCapsule,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+pub async fn reproduce_capsule_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ReproduceCapsuleBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let replay = replay_capsule(
+        &state.wire,
+        &payload.capsule,
+        payload.base_url.as_deref(),
+        &ws.config.volatile_paths,
+    )
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    Ok(Json(json!({ "replay": replay })))
+}
+
+fn resolve_scan_root(workspace_root: &std::path::Path, rel_or_abs: Option<&str>) -> PathBuf {
+    match rel_or_abs.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            let candidate = PathBuf::from(p);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                workspace_root.join(candidate)
+            }
+        }
+        None => workspace_root.to_path_buf(),
+    }
+}
+
+fn read_cached_scan(state: &ServerState) -> Option<ScanReport> {
+    state
+        .last_scan
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn cache_scan(state: &ServerState, report: &ScanReport) {
+    let mut guard = state
+        .last_scan
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(report.clone());
+}
+
+async fn get_or_scan_repo(state: &ServerState) -> std::result::Result<ScanReport, ApiError> {
+    if let Some(existing) = read_cached_scan(state) {
+        return Ok(existing);
+    }
+    let root = state.workspace_root.clone();
+    let report = tokio::task::spawn_blocking(move || scan_repository(&root))
+        .await
+        .map_err(|e| ApiError::Internal(format!("scan join error: {e}")))?
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    cache_scan(state, &report);
+    Ok(report)
+}
+
+async fn load_recent_full_runs(
+    state: &ServerState,
+    limit: usize,
+) -> std::result::Result<Vec<RunRecord>, ApiError> {
+    let summaries = state
+        .flight
+        .list_runs(FlightQuery {
+            limit,
+            ..FlightQuery::default()
+        })
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut runs = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        if let Ok(Some(rec)) = state.flight.get_run(&s.id).await {
+            runs.push(rec);
+        }
+    }
+    Ok(runs)
 }
 
 /// Built-in offline loopback sandbox routes so `recon init --demo && recon ui` exercises

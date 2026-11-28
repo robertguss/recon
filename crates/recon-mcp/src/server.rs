@@ -4,9 +4,13 @@ use recon_airlock::{
     AirlockOutput, MaskConfig, MaskEngine, ReversibleAliasMap, inspect_outbound,
     scrub_response_for_ai, scrub_text_secrets,
 };
+use recon_contracts::{
+    compute_three_way_drift, export_capsule, render_capsule_markdown, verify_capsule,
+};
 use recon_core::diff::compute_semantic_diff;
 use recon_core::{HeaderEntry, HttpMethod, RequestSpec, ResponseSnapshot, Workspace, template};
 use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
+use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -300,6 +304,31 @@ async fn call_tool(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("run `{run_id}` not found"))?;
             let airlocked = airlock_record(ctx, &rec).await;
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let scan_root = ctx.workspace_root.clone();
+            let scan_res = tokio::task::spawn_blocking(move || scan_repository(&scan_root))
+                .await
+                .ok()
+                .and_then(std::result::Result::ok);
+
+            let handler_location = ws
+                .find_request(&rec.request_id)
+                .and_then(|r| r.handler_location.as_deref())
+                .and_then(SourceLocation::parse_handler_tag)
+                .or_else(|| {
+                    scan_res.as_ref().and_then(|scan| {
+                        scan.routes
+                            .iter()
+                            .find(|r| {
+                                r.method.as_str() == rec.method && paths_match(&rec.url, &r.path)
+                            })
+                            .map(|r| r.location.clone())
+                    })
+                });
+
+            let recent = load_airlocked_recent_runs(ctx, Some(&rec.request_id), 10).await;
+            let drift = compute_three_way_drift(scan_res.as_ref(), &ws, &recent);
+
             Ok(json!({
                 "id": rec.id,
                 "ts_utc": rec.ts_utc,
@@ -314,6 +343,8 @@ async fn call_tool(
                 "waterfall": rec.waterfall,
                 "tls": rec.tls,
                 "assertions": rec.assertions,
+                "handler_location": handler_location,
+                "drift_warnings": drift.field_drifts,
                 "airlocked_response": airlocked.body,
                 "airlocked_headers": airlocked.headers,
                 "masked_paths": airlocked.masked_paths,
@@ -609,8 +640,125 @@ async fn call_tool(
                 "salt_fingerprint": ctx.mask_engine.salt_fingerprint(),
             }))
         }
+        "recon_scan_codebase" => {
+            let target_root = resolve_scan_path(
+                &ctx.workspace_root,
+                args.get("path").and_then(|v| v.as_str()),
+            );
+            let sync_flag = args.get("sync").and_then(|v| v.as_bool()).unwrap_or(false);
+            let report = tokio::task::spawn_blocking(move || scan_repository(&target_root))
+                .await
+                .map_err(|e| format!("scan task join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+            let sync = if sync_flag {
+                let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+                Some(sync_scan_to_workspace(&ws, &report, true).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+            Ok(json!({
+                "scan": report,
+                "sync": sync,
+            }))
+        }
+        "recon_drift_report" => {
+            let target_root = resolve_scan_path(
+                &ctx.workspace_root,
+                args.get("path").and_then(|v| v.as_str()),
+            );
+            let scan = tokio::task::spawn_blocking(move || scan_repository(&target_root))
+                .await
+                .map_err(|e| format!("scan task join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let recent = load_airlocked_recent_runs(ctx, None, 40).await;
+            let drift = compute_three_way_drift(Some(&scan), &ws, &recent);
+            Ok(json!({
+                "drift": drift,
+                "frameworks_detected": scan.frameworks_detected,
+            }))
+        }
+        "recon_export_capsule" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required parameter `run_id`".to_string())?;
+            let want_md = args
+                .get("markdown")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let rec = ctx
+                .flight
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run `{run_id}` not found"))?;
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let handler_loc = ws
+                .find_request(&rec.request_id)
+                .and_then(|r| r.handler_location.as_deref())
+                .and_then(SourceLocation::parse_handler_tag);
+            let capsule = export_capsule(
+                &rec,
+                &ws.config.name,
+                handler_loc,
+                Vec::new(),
+                &ctx.mask_engine,
+                &ctx.mask_config,
+            )
+            .map_err(|e| e.to_string())?;
+            let verification = verify_capsule(&capsule);
+            let markdown = want_md.then(|| render_capsule_markdown(&capsule));
+            Ok(json!({
+                "capsule": capsule,
+                "verification": verification,
+                "markdown": markdown,
+            }))
+        }
         _ => Err(format!("Unknown tool `{name}`")),
     }
+}
+
+fn resolve_scan_path(workspace_root: &std::path::Path, raw: Option<&str>) -> PathBuf {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            let candidate = PathBuf::from(p);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                workspace_root.join(candidate)
+            }
+        }
+        None => workspace_root.to_path_buf(),
+    }
+}
+
+async fn load_airlocked_recent_runs(
+    ctx: &McpContext,
+    request_id: Option<&str>,
+    limit: usize,
+) -> Vec<RunRecord> {
+    let Ok(summaries) = ctx
+        .flight
+        .list_runs(FlightQuery {
+            request_id: request_id.map(ToString::to_string),
+            limit,
+            ..FlightQuery::default()
+        })
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for s in summaries {
+        if let Ok(Some(mut rec)) = ctx.flight.get_run(&s.id).await {
+            let safe = airlock_record(ctx, &rec).await;
+            rec.res_headers = safe.headers;
+            rec.res_body = safe.body;
+            records.push(rec);
+        }
+    }
+    records
 }
 
 async fn airlock_record(ctx: &McpContext, rec: &RunRecord) -> AirlockOutput {
@@ -708,6 +856,39 @@ fn tool_definitions() -> Value {
             "name": "recon_verify_airlock",
             "description": "Audit the SHA-256 hash chain in the Flight Recorder ledger and report the active Airlock salt fingerprint.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "recon_scan_codebase",
+            "description": "Scan local repository code and API specs to discover HTTP routes, DTOs, and exact file:line handler locations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "sync": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "recon_drift_report",
+            "description": "Compute Three-Way Drift Radar findings across source code, .http collections, and airlocked Flight Recorder traffic.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "recon_export_capsule",
+            "description": "Export a tamper-evident Zero-PII Bug Report Capsule and optional Markdown summary from a Flight Recorder run ID.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "markdown": { "type": "boolean", "default": true }
+                }
+            }
         }
     ])
 }

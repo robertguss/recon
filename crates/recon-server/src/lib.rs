@@ -12,11 +12,12 @@ use axum::routing::{delete, get, post};
 use recon_airlock::{MaskConfig, MaskEngine};
 use recon_core::Workspace;
 use recon_flight::{FlightQuery, FlightStore};
+use recon_scan::ScanReport;
 use recon_wire::{WireClient, WireClientConfig};
 use rust_embed::Embed;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -46,6 +47,8 @@ pub struct ServerState {
     pub session_token: String,
     /// Broadcast channel streaming live runs to WebSocket clients.
     pub events_tx: broadcast::Sender<LiveEvent>,
+    /// Cached repository route & DTO scan report.
+    pub last_scan: Arc<RwLock<Option<ScanReport>>>,
     /// Bound socket address.
     listen_addr: Arc<SocketAddr>,
 }
@@ -112,6 +115,7 @@ pub async fn start_server(
         mask_config,
         session_token: session_token.clone(),
         events_tx: events_tx.clone(),
+        last_scan: Arc::new(RwLock::new(None)),
         listen_addr: Arc::new(actual_addr),
     };
 
@@ -191,6 +195,29 @@ pub fn build_router(state: ServerState) -> Router {
             post(routes::airlock_preview_handler),
         )
         .route("/api/v1/ledger/verify", get(routes::verify_ledger))
+        .route("/api/v1/scan", post(routes::scan_codebase_handler))
+        .route("/api/v1/routes", get(routes::list_code_routes_handler))
+        .route("/api/v1/drift", get(routes::get_drift_report_handler))
+        .route(
+            "/api/v1/contracts/infer",
+            post(routes::infer_contract_handler),
+        )
+        .route(
+            "/api/v1/contracts/check",
+            post(routes::check_contract_handler),
+        )
+        .route(
+            "/api/v1/capsules/export",
+            post(routes::export_capsule_handler),
+        )
+        .route(
+            "/api/v1/capsules/verify",
+            post(routes::verify_capsule_handler),
+        )
+        .route(
+            "/api/v1/capsules/reproduce",
+            post(routes::reproduce_capsule_handler),
+        )
         .route("/_sandbox/{env}/v1/students", get(routes::sandbox_students))
         .route(
             "/_sandbox/local/v1/enrollments",

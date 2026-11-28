@@ -1,11 +1,18 @@
 import type {
   AirlockOutput,
+  BugCapsule,
+  CapsuleReplayResult,
+  CapsuleVerification,
+  ContractCheckReport,
   RequestSpec,
   RunRecord,
   RunSummary,
+  ScanReport,
   SecretViolation,
   SemanticDiff,
   SendResult,
+  SyncSummary,
+  ThreeWayDriftReport,
   TwinApiResponse,
   WorkspaceSnapshot,
 } from '../types';
@@ -155,6 +162,50 @@ export const reconApi = {
         head_hash: string;
       };
     }>('/api/v1/ledger/verify'),
+
+  scan: (sync = false, path?: string) =>
+    apiFetch<{ scan: ScanReport; sync?: SyncSummary | null }>('/api/v1/scan', {
+      method: 'POST',
+      body: JSON.stringify({ sync, path }),
+    }),
+
+  routes: () => apiFetch<{ scan: ScanReport }>('/api/v1/routes'),
+
+  drift: () => apiFetch<{ drift: ThreeWayDriftReport }>('/api/v1/drift'),
+
+  inferContract: (runId: string, name?: string) =>
+    apiFetch<{ document: Record<string, unknown>; yaml: string }>('/api/v1/contracts/infer', {
+      method: 'POST',
+      body: JSON.stringify({ run_id: runId, name }),
+    }),
+
+  checkContract: (yaml: string, runId: string) =>
+    apiFetch<{ report: ContractCheckReport }>('/api/v1/contracts/check', {
+      method: 'POST',
+      body: JSON.stringify({ yaml, run_id: runId }),
+    }),
+
+  exportCapsule: (runId: string) =>
+    apiFetch<{
+      capsule: BugCapsule;
+      verification: CapsuleVerification;
+      markdown: string;
+    }>('/api/v1/capsules/export', {
+      method: 'POST',
+      body: JSON.stringify({ run_id: runId }),
+    }),
+
+  verifyCapsule: (capsule: BugCapsule) =>
+    apiFetch<{ verification: CapsuleVerification }>('/api/v1/capsules/verify', {
+      method: 'POST',
+      body: JSON.stringify({ capsule }),
+    }),
+
+  reproduceCapsule: (capsule: BugCapsule, baseUrl?: string) =>
+    apiFetch<{ replay: CapsuleReplayResult }>('/api/v1/capsules/reproduce', {
+      method: 'POST',
+      body: JSON.stringify({ capsule, base_url: baseUrl || undefined }),
+    }),
 };
 
 export function connectLiveEvents(onRun: (summary: RunSummary) => void): () => void {

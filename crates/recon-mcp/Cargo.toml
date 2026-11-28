@@ -11,8 +11,10 @@ workspace = true
 
 [dependencies]
 recon-airlock.workspace = true
+recon-contracts.workspace = true
 recon-core.workspace = true
 recon-flight.workspace = true
+recon-scan.workspace = true
 recon-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true

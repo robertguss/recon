@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { GitCompare, Play, Plus, Save, Shield, Trash2 } from 'lucide-react';
-import type { AssertionSpec, KeyValue, RequestSpec } from '../types';
-import { getBodyText, looksLikeCurl, methodColorVar } from '../utils';
+import { AlertTriangle, FileCode2, GitCompare, Play, Plus, Save, Shield, Trash2 } from 'lucide-react';
+import type { AssertionSpec, DiscoveredRoute, KeyValue, RequestSpec } from '../types';
+import { formatEditorUri, getBodyText, looksLikeCurl, methodColorVar } from '../utils';
 import { CodeEditor } from './CodeEditor';
 
 type ComposerTab = 'params' | 'auth' | 'headers' | 'body' | 'assertions' | 'scope';
@@ -11,11 +11,16 @@ interface RequestComposerProps {
   environments: string[];
   activeEnv: string;
   sending: boolean;
+  workspaceRoot: string;
+  editorUriTemplate: string;
+  matchedRoute: DiscoveredRoute | null;
+  driftCount: number;
   onChange: (next: RequestSpec) => void;
   onSend: () => void;
   onTwinRun: (envB: string) => void;
   onSave: () => void;
   onPasteCurl: (curlCommand: string) => void;
+  onOpenDriftTab: () => void;
 }
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
@@ -25,15 +30,23 @@ export function RequestComposer({
   environments,
   activeEnv,
   sending,
+  workspaceRoot,
+  editorUriTemplate,
+  matchedRoute,
+  driftCount,
   onChange,
   onSend,
   onTwinRun,
   onSave,
   onPasteCurl,
+  onOpenDriftTab,
 }: RequestComposerProps) {
   const [tab, setTab] = useState<ComposerTab>('body');
   const otherEnv = environments.find((e) => e !== activeEnv) ?? 'staging';
   const [twinEnvB, setTwinEnvB] = useState(otherEnv);
+  const effectiveHandler =
+    request.handler_location ??
+    (matchedRoute ? `${matchedRoute.location.file}:${matchedRoute.location.line}` : null);
 
   const handleUrlChange = (val: string) => {
     if (looksLikeCurl(val)) {
@@ -155,6 +168,60 @@ export function RequestComposer({
             </button>
           </div>
         </div>
+
+        {(effectiveHandler || driftCount > 0) && (
+          <div
+            className="flex items-center justify-between gap-2 rounded border px-2.5 py-1 text-[11px]"
+            style={{
+              background: 'var(--bg-sidebar)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <div className="mono flex items-center gap-1.5 min-w-0">
+              {effectiveHandler ? (
+                <>
+                  <FileCode2 className="h-3 w-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="truncate">↳ {effectiveHandler}</span>
+                  {matchedRoute && (
+                    <span
+                      className="rounded px-1 py-0.2 text-[9.5px] shrink-0"
+                      style={{ background: 'var(--bg-hover)', color: 'var(--text-muted)' }}
+                    >
+                      {matchedRoute.framework}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span style={{ color: 'var(--text-muted)' }}>Code handler telemetry</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {driftCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenDriftTab}
+                  className="mono inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer"
+                  style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                >
+                  <AlertTriangle className="h-2.5 w-2.5" />
+                  <span>{driftCount} drift</span>
+                </button>
+              )}
+              {effectiveHandler && (
+                <a
+                  href={formatEditorUri(editorUriTemplate, workspaceRoot, effectiveHandler)}
+                  className="inline-flex items-center gap-1 hover:underline"
+                  style={{ color: 'var(--accent)' }}
+                  title="Jump directly to backend handler in editor (press G then H)"
+                >
+                  <span>Open in Editor</span>
+                  <span className="kbd">G H</span>
+                </a>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Sub-tabs */}

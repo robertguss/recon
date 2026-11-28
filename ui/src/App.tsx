@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FirewallBlockedError, connectLiveEvents, reconApi } from './api/client';
+import { CapsuleModal } from './components/CapsuleModal';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette';
 import { FirewallAlertModal } from './components/FirewallAlertModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
@@ -11,15 +12,18 @@ import { TopBar } from './components/TopBar';
 import type {
   AirlockOutput,
   DecodedJwt,
+  DiscoveredRoute,
   RedirectHop,
   RequestSpec,
   RunRecord,
   RunSummary,
   SecretViolation,
   SemanticDiff,
+  ThreeWayDriftReport,
   TwinApiResponse,
   WorkspaceSnapshot,
 } from './types';
+import { findMatchingCodeRoute, formatEditorUri } from './utils';
 
 function emptyRequest(): RequestSpec {
   return {
@@ -63,8 +67,13 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [capsuleOpen, setCapsuleOpen] = useState(false);
   const [firewallViolations, setFirewallViolations] = useState<SecretViolation[] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [codeRoutes, setCodeRoutes] = useState<DiscoveredRoute[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [driftReport, setDriftReport] = useState<ThreeWayDriftReport | null>(null);
+  const lastGKeyRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -90,10 +99,71 @@ export function App() {
         setActiveAirlock(latest.airlock);
         setJwts(latest.jwts);
       }
+      void reconApi
+        .routes()
+        .then((r) => setCodeRoutes(r.scan.routes))
+        .catch(() => {});
+      void reconApi
+        .drift()
+        .then((d) => setDriftReport(d.drift))
+        .catch(() => {});
     } catch (e) {
       showToast(`Load error: ${String(e)}`);
     }
   }, [activeRun, showToast]);
+
+  const refreshDrift = useCallback(async () => {
+    const res = await reconApi.drift();
+    setDriftReport(res.drift);
+  }, []);
+
+  const handleScanRepo = useCallback(
+    async (sync: boolean) => {
+      setScanning(true);
+      try {
+        const res = await reconApi.scan(sync);
+        setCodeRoutes(res.scan.routes);
+        await refreshDrift();
+        if (sync && res.sync) {
+          await loadWorkspace();
+          showToast(
+            `Synced: ${res.sync.updated_existing} tagged, ${res.sync.added_new} new route(s)`
+          );
+        } else {
+          showToast(
+            `Scanned ${res.scan.files_scanned} files: ${res.scan.routes.length} routes`
+          );
+        }
+      } catch (e) {
+        showToast(String(e));
+      } finally {
+        setScanning(false);
+      }
+    },
+    [loadWorkspace, refreshDrift, showToast]
+  );
+
+  const handleSelectCodeRoute = useCallback((route: DiscoveredRoute) => {
+    setActiveRequest({
+      id: route.id,
+      name: route.handler_name ?? `${route.method} ${route.path}`,
+      folder: `Code (${route.framework})`,
+      handler_location: `${route.location.file}:${route.location.line}`,
+      source_file: null,
+      method: route.method,
+      url: `{{base_url}}${route.path}`,
+      query: [],
+      headers: [],
+      auth: { kind: 'none' },
+      body: route.method === 'POST' || route.method === 'PUT' || route.method === 'PATCH'
+        ? { kind: 'json', data: '{\n  \n}' }
+        : { kind: 'none' },
+      assertions: [{ kind: 'status_in_range', data: { min: 200, max: 299 } }],
+      taint_scopes: [],
+      timeout_ms: 15000,
+      follow_redirects: true,
+    });
+  }, []);
 
   useEffect(() => {
     void loadWorkspace();
@@ -210,6 +280,16 @@ export function App() {
     [activeRequest.id, activeRequest.source_file, showToast]
   );
 
+  const matchedRoute = useMemo(
+    () => findMatchingCodeRoute(activeRequest, codeRoutes),
+    [activeRequest, codeRoutes]
+  );
+  const effectiveHandlerLocation =
+    activeRequest.handler_location ??
+    (matchedRoute ? `${matchedRoute.location.file}:${matchedRoute.location.line}` : null);
+  const editorUriTemplate = ws?.editor_uri_template ?? 'vscode://file/{path}:{line}';
+  const workspaceRoot = ws?.root ?? '';
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const meta = e.metaKey || e.ctrlKey;
@@ -255,11 +335,25 @@ export function App() {
       if (!inInput && !meta && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         setRespTab((t) => (t === 'diff' ? 'pretty' : 'diff'));
+        return;
+      }
+      if (!inInput && !meta && e.key.toLowerCase() === 'g') {
+        lastGKeyRef.current = Date.now();
+        return;
+      }
+      if (!inInput && !meta && e.key.toLowerCase() === 'h' && Date.now() - lastGKeyRef.current < 800) {
+        lastGKeyRef.current = 0;
+        if (effectiveHandlerLocation) {
+          e.preventDefault();
+          const uri = formatEditorUri(editorUriTemplate, workspaceRoot, effectiveHandlerLocation);
+          window.open(uri, '_self');
+          showToast(`Opening handler ${effectiveHandlerLocation}`);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [ws, activeEnv, handleSend, handleTwin]);
+  }, [ws, activeEnv, handleSend, handleTwin, effectiveHandlerLocation, editorUriTemplate, workspaceRoot, showToast]);
 
   const envs = Object.keys(ws?.environments ?? { local: {} });
   const paletteActions: PaletteAction[] = [
@@ -270,6 +364,10 @@ export function App() {
       hint: '⌘⇧↩',
       run: () => void handleTwin(envs.find((e) => e !== activeEnv) ?? 'staging'),
     },
+    { id: 'scan', label: 'Scan Repository Codebase', run: () => void handleScanRepo(false) },
+    { id: 'sync', label: 'Sync Code Routes to .http (# @handler)', run: () => void handleScanRepo(true) },
+    { id: 'drift-radar', label: 'Open Three-Way Drift & ODCS Radar', run: () => setRespTab('drift') },
+    { id: 'capsule', label: 'Export / Reproduce Zero-PII Bug Capsule', run: () => setCapsuleOpen(true) },
     { id: 'blur', label: 'Toggle Screen-Share PII Demo Mask', hint: 'P', run: () => setDemoBlur((v) => !v) },
     { id: 'diff', label: 'Open Semantic Diff View', hint: 'D', run: () => setRespTab('diff') },
     { id: 'airlock', label: 'Inspect AI Airlock & Zero-PII Receipt', run: () => setRespTab('airlock') },
@@ -287,6 +385,8 @@ export function App() {
       run: () => setActiveRequest(r),
     })),
   ];
+
+  const driftTotal = (driftReport?.breaking_count ?? 0) + (driftReport?.rename_count ?? 0);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden">
@@ -310,6 +410,10 @@ export function App() {
           activeRequestId={activeRequest.id}
           onSelectRequest={(r) => setActiveRequest(r)}
           onNewRequest={() => setActiveRequest(emptyRequest())}
+          codeRoutes={codeRoutes}
+          scanning={scanning}
+          onScanRepo={(sync) => void handleScanRepo(sync)}
+          onSelectCodeRoute={handleSelectCodeRoute}
           runs={ws?.runs ?? []}
           activeRunId={activeRun?.id}
           onSelectRun={(id) => void handleSelectRun(id)}
@@ -322,11 +426,16 @@ export function App() {
             environments={envs}
             activeEnv={activeEnv}
             sending={sending}
+            workspaceRoot={workspaceRoot}
+            editorUriTemplate={editorUriTemplate}
+            matchedRoute={matchedRoute}
+            driftCount={driftTotal}
             onChange={setActiveRequest}
             onSend={() => void handleSend(false)}
             onTwinRun={(envB) => void handleTwin(envB)}
             onSave={() => void handleSave()}
             onPasteCurl={(c) => void handlePasteCurl(c)}
+            onOpenDriftTab={() => setRespTab('drift')}
           />
 
           <ResponseInspector
@@ -335,12 +444,17 @@ export function App() {
             redirects={redirects}
             diffVsPrev={diffVsPrev}
             twinResult={twinResult}
+            drift={driftReport}
             jwts={jwts}
             activeTab={respTab}
             onTabChange={setRespTab}
             demoBlur={demoBlur}
             request={activeRequest}
             activeEnv={activeEnv}
+            workspaceRoot={workspaceRoot}
+            editorUriTemplate={editorUriTemplate}
+            onRefreshDrift={refreshDrift}
+            onOpenCapsule={() => setCapsuleOpen(true)}
             onToggleBaseline={async (id, flag) => {
               await reconApi.setBaseline(id, flag);
               await handleSelectRun(id);
@@ -384,6 +498,11 @@ export function App() {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         onImported={() => void loadWorkspace()}
+      />
+      <CapsuleModal
+        open={capsuleOpen}
+        activeRun={activeRun}
+        onClose={() => setCapsuleOpen(false)}
       />
       <FirewallAlertModal
         violations={firewallViolations}

@@ -6,6 +6,11 @@ use recon_airlock::{
     AirlockError, MaskConfig, MaskEngine, inspect_outbound, scrub_response_for_ai,
     scrub_text_secrets,
 };
+use recon_contracts::{
+    BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
+    render_capsule_markdown, replay_capsule, serialize_odcs_yaml, validate_json_against_odcs,
+    verify_capsule,
+};
 use recon_core::codegen::{CodeGenLang, generate_code};
 use recon_core::diff::compute_semantic_diff;
 use recon_core::http_file::serialize_http_file;
@@ -14,7 +19,8 @@ use recon_core::typegen::{TypeGenLang, generate_types};
 use recon_core::{
     EnvValue, HeaderEntry, HttpMethod, RequestSpec, Workspace, WorkspaceConfig, template,
 };
-use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord};
+use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
+use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -78,6 +84,14 @@ enum Commands {
     Export(ExportArgs),
     /// Audit Flight Recorder hash chain and PII Airlock guarantees.
     Airlock(AirlockArgs),
+    /// Scan repository source code and API specs for routes, DTOs, and handler locations.
+    Scan(ScanArgs),
+    /// Run Three-Way Drift Radar across code, `.http` collections, and Flight Recorder history.
+    Drift(DriftArgs),
+    /// Infer or validate ODCS v3.2.0 YAML data contracts from recorded API responses.
+    Contract(ContractArgs),
+    /// Export, verify, and reproduce tamper-evident Zero-PII Bug Report Capsules.
+    Capsule(CapsuleArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server for AI coding agents.
     Mcp,
     /// Print or install Recon's bundled SKILL.md for AI agents.
@@ -230,6 +244,86 @@ struct SkillArgs {
     install: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct ScanArgs {
+    /// Directory to scan (defaults to `--workspace`).
+    path: Option<PathBuf>,
+    /// Stamp `# @handler file:line` onto matching `.http` files and emit `collections/discovered.http`.
+    #[arg(long)]
+    sync: bool,
+}
+
+#[derive(Args)]
+struct DriftArgs {
+    /// Repository directory to scan alongside workspace collections & runs.
+    path: Option<PathBuf>,
+    /// Exit with code `1` when breaking route or schema drift is detected.
+    #[arg(long)]
+    fail_on_breaking: bool,
+}
+
+#[derive(Args)]
+struct ContractArgs {
+    #[command(subcommand)]
+    cmd: ContractSubcommand,
+}
+
+#[derive(Subcommand)]
+enum ContractSubcommand {
+    /// Infer an ODCS v3.2.0 YAML contract from a recorded Flight Recorder run ID.
+    Infer {
+        /// Flight Recorder run ID.
+        run_id: String,
+        /// Optional contract name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional output path (prints YAML to stdout when omitted).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Validate a recorded Flight Recorder run against an ODCS v3.2.0 YAML contract.
+    Check {
+        /// Path to ODCS v3.2.0 `.yaml` / `.yml` file.
+        contract: PathBuf,
+        /// Flight Recorder run ID to validate.
+        run_id: String,
+    },
+}
+
+#[derive(Args)]
+struct CapsuleArgs {
+    #[command(subcommand)]
+    cmd: CapsuleSubcommand,
+}
+
+#[derive(Subcommand)]
+enum CapsuleSubcommand {
+    /// Export a tamper-evident Zero-PII Bug Report Capsule from a run ID.
+    Export {
+        /// Flight Recorder run ID.
+        run_id: String,
+        /// Optional file path (`bug.capsule.json` or `.md` when `--markdown` is set).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Emit human/GitHub Issue Markdown instead of `.capsule.json`.
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Verify SHA-256 tamper-evidence and Zero-PII invariants of a `.capsule.json` file.
+    Verify {
+        /// Path to `.capsule.json`.
+        file: PathBuf,
+    },
+    /// Re-execute a `.capsule.json` against a live server and compute semantic diff.
+    Reproduce {
+        /// Path to `.capsule.json`.
+        file: PathBuf,
+        /// Override base URL (e.g. `http://127.0.0.1:8080`).
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -266,6 +360,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Import(args) => cmd_import(&cli.workspace, args, fmt),
         Commands::Export(args) => cmd_export(&cli.workspace, args, fmt).await,
         Commands::Airlock(args) => cmd_airlock(&cli.workspace, &cli.salt, args, fmt).await,
+        Commands::Scan(args) => cmd_scan(&cli.workspace, args, fmt).await,
+        Commands::Drift(args) => cmd_drift(&cli.workspace, args, fmt).await,
+        Commands::Contract(args) => cmd_contract(&cli.workspace, args, fmt).await,
+        Commands::Capsule(args) => cmd_capsule(&cli.workspace, &cli.salt, args, fmt).await,
         Commands::Mcp => {
             let ctx = recon_mcp::McpContext::open(cli.workspace, &cli.salt)?;
             Box::pin(recon_mcp::run_stdio(ctx)).await?;
@@ -1068,4 +1166,361 @@ fn load_mask_config(ws: &Workspace) -> MaskConfig {
         .filter(|p| p.exists())
         .and_then(|p| MaskConfig::load(&p).ok())
         .unwrap_or_default()
+}
+
+async fn cmd_scan(root: &Path, args: ScanArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let target = args.path.unwrap_or_else(|| root.to_path_buf());
+    let target_clone = target.clone();
+    let report = tokio::task::spawn_blocking(move || scan_repository(&target_clone)).await??;
+    let sync = if args.sync {
+        let ws = Workspace::load(root)?;
+        Some(sync_scan_to_workspace(&ws, &report, true)?)
+    } else {
+        None
+    };
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "scan": report,
+                    "sync": sync,
+                }))?
+            );
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "{} Scanned {} file(s): {} route(s), {} DTO(s) ({})",
+                "✓".green().bold(),
+                report.files_scanned,
+                report.routes.len(),
+                report.dtos.len(),
+                if report.frameworks_detected.is_empty() {
+                    "none".to_string()
+                } else {
+                    report.frameworks_detected.join(", ")
+                }
+            );
+            for r in &report.routes {
+                println!(
+                    "  {:<7} {:<32} [{}] {}",
+                    r.method.as_str().cyan(),
+                    r.path,
+                    r.framework,
+                    r.location.to_handler_tag()
+                );
+            }
+            if let Some(s) = sync {
+                println!(
+                    "Sync: {} existing updated, {} new route(s) written",
+                    s.updated_existing, s.added_new
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_drift(root: &Path, args: DriftArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let scan_root = args.path.unwrap_or_else(|| root.to_path_buf());
+    let scan_clone = scan_root.clone();
+    let scan = tokio::task::spawn_blocking(move || scan_repository(&scan_clone)).await??;
+    let ws = Workspace::load(root)?;
+    let runs = load_recent_full_runs_cli(&ws, 40).await?;
+    let report = compute_three_way_drift(Some(&scan), &ws, &runs);
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "Three-Way Drift Radar: {} breaking, {} rename(s), {} warning(s)",
+                report.breaking_count, report.rename_count, report.warning_count
+            );
+            for rd in &report.route_drifts {
+                println!(
+                    "  [ROUTE {:?}] {} {} — {}",
+                    rd.severity, rd.method, rd.path, rd.message
+                );
+            }
+            for fd in &report.field_drifts {
+                println!(
+                    "  [FIELD {:?}] {} ({}) — {}",
+                    fd.severity, fd.endpoint, fd.field_path, fd.message
+                );
+            }
+        }
+    }
+
+    Ok(if args.fail_on_breaking && report.breaking_count > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+async fn cmd_contract(root: &Path, args: ContractArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    match args.cmd {
+        ContractSubcommand::Infer {
+            run_id,
+            name,
+            output,
+        } => {
+            let flight = FlightStore::open(ws.flight_db_path())?;
+            let rec = flight
+                .get_run(&run_id)
+                .await?
+                .with_context(|| format!("run `{run_id}` not found"))?;
+            flight.close().await?;
+
+            let val: serde_json::Value =
+                serde_json::from_str(&rec.res_body).context("response body is not valid JSON")?;
+            let contract_name = name.unwrap_or(rec.request_name);
+            let doc = infer_odcs_from_samples(
+                &contract_name,
+                Some(&rec.url),
+                std::slice::from_ref(&val),
+            )?;
+            let yaml = serialize_odcs_yaml(&doc)?;
+
+            if let Some(dst) = output {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dst, &yaml)?;
+            }
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "document": doc,
+                            "yaml": yaml,
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    print!("{yaml}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ContractSubcommand::Check { contract, run_id } => {
+            let raw_yaml = std::fs::read_to_string(&contract)
+                .with_context(|| format!("failed to read `{}`", contract.display()))?;
+            let doc = parse_odcs_yaml(&raw_yaml)?;
+            let flight = FlightStore::open(ws.flight_db_path())?;
+            let rec = flight
+                .get_run(&run_id)
+                .await?
+                .with_context(|| format!("run `{run_id}` not found"))?;
+            flight.close().await?;
+
+            let val: serde_json::Value =
+                serde_json::from_str(&rec.res_body).context("response body is not valid JSON")?;
+            let report = validate_json_against_odcs(&val, &doc);
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Contract `{}` check: {} ({} rows, {} violation(s))",
+                        report.contract_name,
+                        if report.valid {
+                            "VALID".green().bold().to_string()
+                        } else {
+                            "INVALID".red().bold().to_string()
+                        },
+                        report.rows_checked,
+                        report.violations.len()
+                    );
+                    for v in &report.violations {
+                        println!("  [{}] {}: {}", v.code, v.column, v.message);
+                    }
+                }
+            }
+
+            Ok(if report.valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+    }
+}
+
+async fn cmd_capsule(
+    root: &Path,
+    salt: &str,
+    args: CapsuleArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    match args.cmd {
+        CapsuleSubcommand::Export {
+            run_id,
+            output,
+            markdown,
+        } => {
+            let flight = FlightStore::open(ws.flight_db_path())?;
+            let rec = flight
+                .get_run(&run_id)
+                .await?
+                .with_context(|| format!("run `{run_id}` not found"))?;
+            flight.close().await?;
+
+            let mask_cfg = load_mask_config(&ws);
+            let engine = MaskEngine::new(
+                salt,
+                mask_cfg.email_domain.as_deref(),
+                mask_cfg.date_shift_days.unwrap_or(30),
+            );
+            let root_owned = root.to_path_buf();
+            let scan = tokio::task::spawn_blocking(move || scan_repository(&root_owned))
+                .await
+                .ok()
+                .and_then(std::result::Result::ok);
+
+            let handler_loc = ws
+                .find_request(&rec.request_id)
+                .and_then(|r| r.handler_location.as_deref())
+                .and_then(SourceLocation::parse_handler_tag)
+                .or_else(|| {
+                    scan.as_ref().and_then(|s| {
+                        s.routes
+                            .iter()
+                            .find(|r| {
+                                r.method.as_str() == rec.method && paths_match(&rec.url, &r.path)
+                            })
+                            .map(|r| r.location.clone())
+                    })
+                });
+
+            let capsule = export_capsule(
+                &rec,
+                &ws.config.name,
+                handler_loc,
+                Vec::new(),
+                &engine,
+                &mask_cfg,
+            )?;
+            let rendered_md = render_capsule_markdown(&capsule);
+            let json_text = serde_json::to_string_pretty(&capsule)?;
+
+            if let Some(dst) = output {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if markdown {
+                    std::fs::write(&dst, &rendered_md)?;
+                } else {
+                    std::fs::write(&dst, &json_text)?;
+                }
+            }
+
+            if markdown {
+                println!("{rendered_md}");
+            } else {
+                match fmt {
+                    OutputFormat::Json | OutputFormat::Agent => println!("{json_text}"),
+                    OutputFormat::Human | OutputFormat::Auto => println!("{json_text}"),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        CapsuleSubcommand::Verify { file } => {
+            let raw = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read `{}`", file.display()))?;
+            let capsule: BugCapsule = serde_json::from_str(&raw)?;
+            let verification = verify_capsule(&capsule);
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&verification)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Capsule `{}` verify: {} (hash_matches={}, zero_leak={})",
+                        capsule.capsule_id,
+                        if verification.valid {
+                            "VALID".green().bold().to_string()
+                        } else {
+                            "INVALID".red().bold().to_string()
+                        },
+                        verification.hash_matches,
+                        verification.zero_leak_verified
+                    );
+                    for f in &verification.findings {
+                        println!("  ! {f}");
+                    }
+                }
+            }
+
+            Ok(if verification.valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        CapsuleSubcommand::Reproduce { file, base_url } => {
+            let raw = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read `{}`", file.display()))?;
+            let capsule: BugCapsule = serde_json::from_str(&raw)?;
+            let wire = WireClient::new(WireClientConfig::default());
+            let replay = replay_capsule(
+                &wire,
+                &capsule,
+                base_url.as_deref(),
+                &ws.config.volatile_paths,
+            )
+            .await?;
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&replay)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Reproduce `{}` -> {} (captured HTTP {}, live HTTP {}, {:.1}ms, identical={})",
+                        replay.capsule_id,
+                        replay.replayed_url,
+                        replay.captured_status,
+                        replay.live_status,
+                        replay.live_total_ms,
+                        replay.identical
+                    );
+                }
+            }
+
+            Ok(if replay.live_status >= 400 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+    }
+}
+
+async fn load_recent_full_runs_cli(ws: &Workspace, limit: usize) -> Result<Vec<RunRecord>> {
+    let flight = FlightStore::open(ws.flight_db_path())?;
+    let summaries = flight
+        .list_runs(FlightQuery {
+            limit,
+            ..FlightQuery::default()
+        })
+        .await?;
+    let mut out = Vec::with_capacity(summaries.len());
+    for s in summaries {
+        if let Some(rec) = flight.get_run(&s.id).await? {
+            out.push(rec);
+        }
+    }
+    flight.close().await?;
+    Ok(out)
 }

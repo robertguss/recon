@@ -55,6 +55,7 @@ export interface RequestSpec {
   id: string;
   name: string;
   folder?: string | null;
+  handler_location?: string | null;
   source_file?: string | null;
   method: HttpMethod;
   url: string;
@@ -231,12 +232,155 @@ export interface WorkspaceSnapshot {
   root: string;
   default_env: string;
   volatile_paths: string[];
+  editor_uri_template?: string;
   environments: Record<string, Record<string, EnvVarView>>;
   requests: RequestSpec[];
   runs: RunSummary[];
   volatile_ignores: VolatileIgnoreRule[];
   airlock_salt_fingerprint: string;
   sandbox_base_url: string;
+}
+
+export interface SourceLocation {
+  file: string;
+  line: number;
+  symbol?: string | null;
+}
+
+export interface DtoField {
+  name: string;
+  raw_type: string;
+  logical_type: string;
+  required: boolean;
+}
+
+export interface DiscoveredDto {
+  name: string;
+  language: string;
+  location: SourceLocation;
+  fields: DtoField[];
+}
+
+export interface DiscoveredRoute {
+  id: string;
+  method: HttpMethod;
+  path: string;
+  raw_path: string;
+  framework: string;
+  location: SourceLocation;
+  handler_name?: string | null;
+  auth_hint?: string | null;
+  request_dto?: string | null;
+  response_dto?: string | null;
+}
+
+export interface ScanReport {
+  root: string;
+  files_scanned: number;
+  frameworks_detected: string[];
+  routes: DiscoveredRoute[];
+  dtos: DiscoveredDto[];
+  warnings: string[];
+}
+
+export interface SyncSummary {
+  updated_existing: number;
+  added_new: number;
+  generated_file?: string | null;
+  modified_files: string[];
+}
+
+export type DriftSeverity = 'breaking' | 'rename_candidate' | 'warning' | 'info';
+export type DriftDimension =
+  | 'code_vs_collection'
+  | 'code_vs_live_wire'
+  | 'collection_vs_live_wire'
+  | 'baseline_vs_latest';
+
+export interface RouteDrift {
+  dimension: DriftDimension;
+  severity: DriftSeverity;
+  method: string;
+  path: string;
+  message: string;
+  handler_location?: SourceLocation | null;
+}
+
+export interface FieldDrift {
+  dimension: DriftDimension;
+  severity: DriftSeverity;
+  endpoint: string;
+  field_path: string;
+  message: string;
+  baseline_type?: string | null;
+  observed_type?: string | null;
+  rename_from?: string | null;
+  rename_to?: string | null;
+  similarity?: number | null;
+  handler_location?: SourceLocation | null;
+}
+
+export interface ThreeWayDriftReport {
+  breaking_count: number;
+  rename_count: number;
+  warning_count: number;
+  route_drifts: RouteDrift[];
+  field_drifts: FieldDrift[];
+}
+
+export interface ContractViolation {
+  row_index?: number | null;
+  column: string;
+  code: string;
+  message: string;
+}
+
+export interface ContractCheckReport {
+  valid: boolean;
+  contract_name: string;
+  rows_checked: number;
+  violations: ContractViolation[];
+}
+
+export interface BugCapsule {
+  schema_version: string;
+  capsule_id: string;
+  created_at: string;
+  workspace_name: string;
+  method: string;
+  url: string;
+  handler_location?: SourceLocation | null;
+  request_headers: HeaderEntry[];
+  request_body: string;
+  status: number;
+  protocol: string;
+  waterfall: TimingWaterfall;
+  airlocked_response_headers: HeaderEntry[];
+  airlocked_response_body: string;
+  assertions: AssertionResult[];
+  drift_summary: FieldDrift[];
+  curl_repro: string;
+  airlock_email_domain: string;
+  compliance_receipt: ComplianceReceipt;
+  capsule_sha256: string;
+}
+
+export interface CapsuleVerification {
+  valid: boolean;
+  hash_matches: boolean;
+  zero_leak_verified: boolean;
+  findings: string[];
+}
+
+export interface CapsuleReplayResult {
+  capsule_id: string;
+  captured_status: number;
+  live_status: number;
+  replayed_url: string;
+  status_changed: boolean;
+  identical: boolean;
+  live_total_ms: number;
+  diff: SemanticDiff;
 }
 
 export interface SendResult {

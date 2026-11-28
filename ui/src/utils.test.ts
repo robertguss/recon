@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractTableFromJson,
+  findMatchingCodeRoute,
   formatBytes,
+  formatEditorUri,
   getBodyText,
   looksLikeCurl,
+  normalizeRoutePath,
   toCsv,
   toJsonl,
 } from './utils';
@@ -39,5 +42,40 @@ describe('Recon UI utilities', () => {
     expect(formatBytes(2048)).toBe('2.0 KB');
     expect(getBodyText({ kind: 'none' })).toBe('');
     expect(getBodyText({ kind: 'json', data: '{"ok":true}' })).toBe('{"ok":true}');
+  });
+
+  it('normalizes code routes and formats editor URIs accurately', () => {
+    expect(normalizeRoutePath('{{base_url}}/bills/:id/pay')).toBe('/bills/{id}/pay');
+    expect(
+      formatEditorUri('vscode://file/{path}:{line}', '/repo/app/', 'src/routes.rs:148')
+    ).toBe('vscode://file//repo/app/src/routes.rs:148');
+
+    const matched = findMatchingCodeRoute(
+      {
+        id: '1',
+        name: 'Pay',
+        method: 'POST',
+        url: '{{base_url}}/bills/42/pay',
+        query: [],
+        headers: [],
+        auth: { kind: 'none' },
+        body: { kind: 'none' },
+        assertions: [],
+        taint_scopes: [],
+        timeout_ms: 15000,
+        follow_redirects: true,
+      },
+      [
+        {
+          id: 'post-bills-id-pay',
+          method: 'POST',
+          path: '/bills/{id}/pay',
+          raw_path: '/bills/:id/pay',
+          framework: 'arvo',
+          location: { file: 'main.mo', line: 33, symbol: 'Routes.pay_bill' },
+        },
+      ]
+    );
+    expect(matched?.framework).toBe('arvo');
   });
 });

@@ -103,7 +103,20 @@ async fn mcp_airlocks_pii_and_enforces_mutation_policy() {
     let init_val: Value = serde_json::from_str(&init_line).unwrap();
     assert_eq!(init_val["result"]["serverInfo"]["name"], "recon");
 
-    // 2. recon_inspect_run scrubs real PII & emits Zero-PII receipt
+    // Add backend source file matching GET /v1/students so recon_inspect_run & scan enrich handler_location
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/api.rs"),
+        r#"
+use axum::{Router, routing::get};
+pub fn routes() -> Router {
+    Router::new().route("/v1/students", get(list_students))
+}
+"#,
+    )
+    .unwrap();
+
+    // 2. recon_inspect_run scrubs real PII, enriches handler_location, & emits Zero-PII receipt
     let inspect_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -127,6 +140,39 @@ async fn mcp_airlocks_pii_and_enforces_mutation_policy() {
     )
     .unwrap();
     assert_eq!(inner["compliance_receipt"]["verified_zero_leak"], true);
+    assert_eq!(inner["handler_location"]["file"], "src/api.rs");
+
+    // 2b. recon_scan_codebase, recon_drift_report, and recon_export_capsule all pass Zero-PII
+    for (rpc_id, tool_name, args_json) in [
+        (21, "recon_scan_codebase", json!({})),
+        (22, "recon_drift_report", json!({})),
+        (
+            23,
+            "recon_export_capsule",
+            json!({ "run_id": recorded.id, "markdown": true }),
+        ),
+    ] {
+        let req_msg = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args_json }
+        });
+        cli_w
+            .write_all(format!("{req_msg}\n").as_bytes())
+            .await
+            .unwrap();
+        cli_w.flush().await.unwrap();
+        let reply_line = lines.next_line().await.unwrap().unwrap();
+        assert!(!reply_line.contains("Clara Realstudent"));
+        assert!(!reply_line.contains("clara.realstudent@school.edu"));
+        assert!(!reply_line.contains("secretcookie"));
+        let reply_val: Value = serde_json::from_str(&reply_line).unwrap();
+        assert_eq!(
+            reply_val["result"]["isError"], false,
+            "{tool_name} failed: {reply_line}"
+        );
+    }
 
     // 3. recon_send_request blocks mutating DELETE against non-local host
     let blocked_req = json!({

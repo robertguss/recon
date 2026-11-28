@@ -23,6 +23,17 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
    - CLI: `recon test --env local --format agent`
 5. **Verify Airlock & SHA-256 hash chain integrity:**
    - CLI: `recon airlock verify --format agent`
+6. **Code-Aware Route Discovery & Grounding:**
+   - MCP: `recon_scan_codebase(path?, sync?)` (populates `# @handler <file>:<line>`)
+   - CLI: `recon scan . --sync --format agent`
+   - Note: `recon_inspect_run` automatically enriches `handler_location` (`file:line`) and `drift_warnings` for failed endpoints.
+7. **Three-Way Drift Radar & ODCS v3.2.0 Contracts (`datakeel` parity):**
+   - MCP: `recon_drift_report(path?)`
+   - CLI: `recon drift --fail-on-breaking --format agent`
+   - CLI: `recon contract infer <run-id> -o api.odcs.yaml` / `recon contract check api.odcs.yaml <run-id>`
+8. **Zero-PII Bug Report Capsules:**
+   - MCP: `recon_export_capsule(run_id, markdown?)`
+   - CLI: `recon capsule export <run-id> -o bug.capsule.json` / `recon capsule verify bug.capsule.json` / `recon capsule reproduce bug.capsule.json --base-url http://127.0.0.1:8080`
 
 ## Safety Contract
 

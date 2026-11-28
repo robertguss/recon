@@ -116,4 +116,101 @@ Authorization: Bearer {{PROD_STRIPE_KEY}}
     assert_eq!(fw_out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&fw_out.stderr);
     assert!(stderr.contains("E_FIREWALL_BLOCKED"));
+
+    // Phase 2 CLI E2E: extract run_id -> scan -> contract infer/check -> capsule export/verify/reproduce -> drift
+    let send_val: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let run_id = send_val["run_id"].as_str().unwrap().to_string();
+
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/api.rs"),
+        "use axum::{Router, routing::get};\npub fn app() -> Router { Router::new().route(\"/v1/students\", get(list_students)) }\n",
+    )
+    .unwrap();
+
+    let d3 = dir.path().to_path_buf();
+    let contract_path = d3.join("students.odcs.yaml");
+    let cp_clone = contract_path.clone();
+    let run_id_clone = run_id.clone();
+    tokio::task::spawn_blocking(move || {
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d3)
+            .args(["scan", "--sync", "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("/v1/students"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d3)
+            .args(["drift", "--format", "json"])
+            .assert()
+            .success();
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d3)
+            .args(["contract", "infer", &run_id_clone, "-o"])
+            .arg(&cp_clone)
+            .assert()
+            .success();
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d3)
+            .args(["contract", "check"])
+            .arg(&cp_clone)
+            .args([&run_id_clone, "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"valid\": true"));
+    })
+    .await
+    .unwrap();
+
+    let cap_path = dir.path().join("bug.capsule.json");
+    let d4 = dir.path().to_path_buf();
+    let cap_clone = cap_path.clone();
+    tokio::task::spawn_blocking(move || {
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d4)
+            .args(["capsule", "export", &run_id, "-o"])
+            .arg(&cap_clone)
+            .assert()
+            .success();
+    })
+    .await
+    .unwrap();
+
+    let raw_cap = std::fs::read_to_string(&cap_path).unwrap();
+    assert!(!raw_cap.contains("ada.real@college.edu"));
+    assert!(!raw_cap.contains("123-45-6789"));
+
+    let d5 = dir.path().to_path_buf();
+    let mock_uri = server.uri();
+    tokio::task::spawn_blocking(move || {
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d5)
+            .args(["capsule", "verify"])
+            .arg(&cap_path)
+            .args(["--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"valid\": true"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d5)
+            .args(["capsule", "reproduce"])
+            .arg(&cap_path)
+            .args(["--base-url", &mock_uri, "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"live_status\": 200"));
+    })
+    .await
+    .unwrap();
 }
