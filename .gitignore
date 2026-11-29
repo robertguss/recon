@@ -9,3 +9,5 @@
 .recon/secrets.local.toml
 *.capsule
 .DS_Store
+/ui/playwright-report
+/ui/test-results

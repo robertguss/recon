@@ -1,17 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FirewallBlockedError, connectLiveEvents, reconApi } from './api/client';
-import { CapsuleModal } from './components/CapsuleModal';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette';
 import { FirewallAlertModal } from './components/FirewallAlertModal';
-import { FlowRunnerModal } from './components/FlowRunnerModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
-import { ImportModal } from './components/ImportModal';
-import { ProtocolsModal, type ProtocolTab } from './components/ProtocolsModal';
-import { ProxyControlModal } from './components/ProxyControlModal';
+import type { ProtocolTab } from './components/ProtocolsModal';
 import { RequestComposer } from './components/RequestComposer';
 import { ResponseInspector, type ResponseTab } from './components/ResponseInspector';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+
+const CapsuleModal = lazy(() =>
+  import('./components/CapsuleModal').then((m) => ({ default: m.CapsuleModal })),
+);
+const FlowRunnerModal = lazy(() =>
+  import('./components/FlowRunnerModal').then((m) => ({ default: m.FlowRunnerModal })),
+);
+const ImportModal = lazy(() =>
+  import('./components/ImportModal').then((m) => ({ default: m.ImportModal })),
+);
+const ProtocolsModal = lazy(() =>
+  import('./components/ProtocolsModal').then((m) => ({ default: m.ProtocolsModal })),
+);
+const ProxyControlModal = lazy(() =>
+  import('./components/ProxyControlModal').then((m) => ({ default: m.ProxyControlModal })),
+);
 import type {
   AirlockOutput,
   DecodedJwt,
@@ -544,38 +556,50 @@ export function App() {
         onClose={() => setSearchOpen(false)}
         onSelectRun={(id) => void handleSelectRun(id)}
       />
-      <ImportModal
-        open={importOpen}
-        onClose={() => setImportOpen(false)}
-        onImported={() => void loadWorkspace()}
-      />
-      <CapsuleModal
-        open={capsuleOpen}
-        activeRun={activeRun}
-        onClose={() => setCapsuleOpen(false)}
-      />
-      <FlowRunnerModal
-        open={flowOpen}
-        activeEnv={activeEnv}
-        onClose={() => setFlowOpen(false)}
-      />
-      <ProxyControlModal
-        open={proxyOpen}
-        sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
-        onStatusChange={(m, s) => {
-          setMockActive(m);
-          setShadowActive(s);
-        }}
-        onClose={() => setProxyOpen(false)}
-      />
-      <ProtocolsModal
-        open={protocolsOpen}
-        initialTab={protocolTab}
-        activeEnv={activeEnv}
-        sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
-        onFirewallBlocked={setFirewallViolations}
-        onClose={() => setProtocolsOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {importOpen && (
+          <ImportModal
+            open={importOpen}
+            onClose={() => setImportOpen(false)}
+            onImported={() => void loadWorkspace()}
+          />
+        )}
+        {capsuleOpen && (
+          <CapsuleModal
+            open={capsuleOpen}
+            activeRun={activeRun}
+            onClose={() => setCapsuleOpen(false)}
+          />
+        )}
+        {flowOpen && (
+          <FlowRunnerModal
+            open={flowOpen}
+            activeEnv={activeEnv}
+            onClose={() => setFlowOpen(false)}
+          />
+        )}
+        {proxyOpen && (
+          <ProxyControlModal
+            open={proxyOpen}
+            sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
+            onStatusChange={(m, s) => {
+              setMockActive(m);
+              setShadowActive(s);
+            }}
+            onClose={() => setProxyOpen(false)}
+          />
+        )}
+        {protocolsOpen && (
+          <ProtocolsModal
+            open={protocolsOpen}
+            initialTab={protocolTab}
+            activeEnv={activeEnv}
+            sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
+            onFirewallBlocked={setFirewallViolations}
+            onClose={() => setProtocolsOpen(false)}
+          />
+        )}
+      </Suspense>
       <FirewallAlertModal
         violations={firewallViolations}
         onClose={() => setFirewallViolations(null)}

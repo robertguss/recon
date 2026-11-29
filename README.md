@@ -1,6 +1,11 @@
 # Recon
 
+[![CI](https://github.com/robertguss/recon/actions/workflows/ci.yml/badge.svg)](https://github.com/robertguss/recon/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/robertguss/recon/blob/main/LICENSE-MIT)
+
 **Local-first, Git-native, code-aware & agent-safe API engineering studio — built in Rust.**
+
+> **Install / Download:** Install from source with `cargo install --path crates/recon-cli`, or grab prebuilt CLI & Tauri v2 desktop binaries (Linux, macOS, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/robertguss/recon/releases).
 
 Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections, an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, native real-time & typed protocols (SSE/AI streams, WebSocket, GraphQL, zero-`protoc` gRPC), and a 19-tool Model Context Protocol (MCP) server for AI coding agents.
 

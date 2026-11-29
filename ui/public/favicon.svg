@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171923" />
+      <stop offset="55%" stop-color="#0C0D10" />
+      <stop offset="100%" stop-color="#090A0D" />
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7582EC" />
+      <stop offset="100%" stop-color="#5E6AD2" />
+    </linearGradient>
+    <radialGradient id="topGlow" cx="28%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#5E6AD2" stop-opacity="0.32" />
+      <stop offset="60%" stop-color="#26B5CE" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0C0D10" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="strokeRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7582EC" stop-opacity="0.68" />
+      <stop offset="50%" stop-color="#2E3240" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#26B5CE" stop-opacity="0.55" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer rounded squircle container -->
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#bg)" />
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#topGlow)" />
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="none" stroke="url(#strokeRim)" stroke-width="18" />
+
+  <!-- Subtle indigo left accent bar reminiscent of Recon header badge -->
+  <rect x="268" y="252" width="102" height="520" rx="28" fill="url(#accentGrad)" />
+
+  <!-- Crisp geometric R bowl & leg -->
+  <path
+    d="M 296 252
+       H 566
+       C 694 252, 772 326, 772 438
+       C 772 522, 720 584, 636 608
+       L 778 772
+       H 644
+       L 516 618
+       H 428
+       V 524
+       H 556
+       C 626 524, 666 490, 666 438
+       C 666 382, 626 346, 556 346
+       H 296
+       Z"
+    fill="#F5F7FA"
+  />
+
+  <!-- Airlock telemetry cyan node + subtle halo -->
+  <circle cx="776" cy="248" r="56" fill="#26B5CE" fill-opacity="0.18" />
+  <circle cx="776" cy="248" r="30" fill="#26B5CE" />
+</svg>

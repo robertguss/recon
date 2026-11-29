@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **Recon** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- **Phase 1 — Core HTTP, Safety & Cockpit:**
+  - `recon-core`: Git-native `.http` parser/serializer, semantic JSON diffing, importers (`curl`, Postman v2.1, Insomnia v4, Bruno `.bru`, OpenAPI 3, HAR), and 6-language DTO/client generation (`TypeScript`, `Rust`, `Python`, `Go`, `Elixir`, `SQL DDL`).
+  - `recon-airlock`: Typestate-enforced **Outbound Secret Leak Firewall** (`inspect_outbound`) and deterministic `maskkeel`-compatible HMAC-SHA256 PII pseudonymization (`MASKKEEL_SALT`) with Zero-PII verification and `ComplianceReceipt`.
+  - `recon-wire`: Rust Hyper + Rustls HTTP/1.1 & HTTP/2 wire client capturing DNS, TCP, TLS, TTFB, and Download waterfalls plus mTLS/certificate telemetry.
+  - `recon-flight`: Append-only SHA-256 hash-chained SQLite WAL + FTS5 Flight Recorder and Twin-Run comparison history.
+  - Linear-grade embedded React/Tailwind/CodeMirror web UI (`Obsidian Dark` & `Daylight Light`, `⌘K` Command Palette, Screen-Share PII Blur `P`) and native Tauri v2 desktop wrapper (`apps/desktop/src-tauri`).
+
+- **Phase 2 — Code Grounding, Three-Way Drift Radar & Verified Capsules:**
+  - `recon-scan`: Tree-sitter multi-language code scanner (Rust/Axum/Actix, TypeScript/Express/Next/Fastify, Python/FastAPI/Flask, Go/Gin/Chi, Ruby/Rails, Elixir/Phoenix) syncing `# @handler` anchors into `.http` files.
+  - `recon-contracts`: Three-way drift detection (code routes vs `.http` collections vs Flight Recorder history), ODCS v3.2.0 (`datakeel`) schema inference/validation, and tamper-evident Zero-PII `.capsule.json` bug report export & replay.
+
+- **Phase 3 — Local Proxies, DAG Workflows, Micro-Load Lab & Smart Pagination:**
+  - `recon-proxy`: Zero-PII Freeze-to-Mock server (with Chaos latency/jitter/error injection), zero-cert Reverse Capture Proxy, async Shadow Mirror, and `notify`-powered Watch Daemon.
+  - `recon-lab`: Topological DAG flow runner (`flows/*.flow.toml`), `HdrHistogram` micro-load tester with p95/p99 SLA gates (`agent_policy.allow_load_envs` & 500-req / 25-concurrency MCP safety caps), and multi-strategy pagination explorer (`Link`, cursor, page, offset) with secret-free `fetchkeel` TOML synthesis.
+
+- **Phase 4 — Real-Time & Schema-Typed Protocols (`recon-proto`):**
+  - Incrementally parsed W3C **SSE & AI/LLM Stream Inspector** decoding OpenAI Chat/Responses, Anthropic, and Gemini deltas with `ttft_ms` and `tokens_per_sec` telemetry behind Airlock.
+  - One-shot and interactive stateful **WebSocket Client** (`ws://`/`wss://`) behind Secret Firewall & PII Airlock.
+  - **GraphQL Studio** (`execute_graphql`, `__schema` introspection, mutation detection).
+  - Pure-Rust **Zero-`protoc` Native gRPC** unary and server-streaming client via `protox` + `prost-reflect` + `prost` over HTTP/2 (`h2` / `h2c`).
+  - **Protocols Studio Modal** in the UI + 3 built-in offline protocol sandboxes (`/_sandbox/{env}/v1/ai/stream`, `/_sandbox/{env}/graphql`, `/_sandbox/ws/echo`).
+  - **19-tool stdio MCP Server** (`recon mcp`) and CLI commands (`recon sse`, `recon ws`, `recon graphql`, `recon grpc`).
+
+- **Release Engineering & CI/E2E (`v0.1.0`):**
+  - GitHub Actions CI (`ci.yml`) running Vitest, Vite code-split build, strict `rustfmt`/`clippy`/`cargo test`/doctests/`rustdoc`, Tauri v2 desktop checks, and Playwright browser E2E (`ui/e2e/recon.spec.ts`).
+  - Multi-platform Release workflow (`release.yml`) building CLI archives + Tauri desktop installers (`.dmg`, `.AppImage`, `.deb`, `.msi`, `.exe`) + `SHA256SUMS.txt`.
+  - Bespoke Obsidian/Indigo/Cyan app icon suite (`.png`, `.ico`, `.icns`, SVG favicon) and Vite manual chunk splitting (`vendor-react`, `vendor-codemirror`, `vendor-icons`, lazy modals).
