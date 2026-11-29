@@ -137,6 +137,7 @@ pub fn scrub_response_for_ai(
     let mut secrets_scrubbed = 0usize;
     let mut masked_paths = Vec::new();
     let mut safe_headers = Vec::with_capacity(headers.len());
+    let mut raw_tokens_seen: Vec<String> = Vec::new();
 
     for h in headers {
         let lc = h.name.to_ascii_lowercase();
@@ -153,8 +154,16 @@ pub fn scrub_response_for_ai(
         } else {
             let (scrubbed, n) = scrub_text_secrets(&h.value, taints);
             secrets_scrubbed += n;
-            let masked_val = engine.mask_free_text(&scrubbed);
-            if masked_val != h.value {
+            let (custom_val, custom_hits) = mask_cfg.apply_custom_rules(&scrubbed);
+            for (rule_name, raw_match) in custom_hits {
+                masked_paths.push(MaskedFieldRecord {
+                    path: format!("header:{lc}"),
+                    strategy: format!("custom_regex:{rule_name}"),
+                });
+                raw_tokens_seen.push(raw_match);
+            }
+            let masked_val = engine.mask_free_text(&custom_val);
+            if masked_val != custom_val {
                 masked_paths.push(MaskedFieldRecord {
                     path: format!("header:{lc}"),
                     strategy: "text_redact".to_string(),
@@ -170,7 +179,6 @@ pub fn scrub_response_for_ai(
     let (body_no_secrets, sec_n) = scrub_text_secrets(body, taints);
     secrets_scrubbed += sec_n;
 
-    let mut raw_tokens_seen: Vec<String> = Vec::new();
     for tok in extract_embedded_pii_tokens(body) {
         if !raw_tokens_seen.contains(&tok) {
             raw_tokens_seen.push(tok);
@@ -201,8 +209,16 @@ pub fn scrub_response_for_ai(
         );
         serde_json::to_string_pretty(&masked_json).unwrap_or_else(|_| masked_json.to_string())
     } else {
-        let masked = engine.mask_free_text(&body_no_secrets);
-        if masked != body_no_secrets {
+        let (custom_body, custom_hits) = mask_cfg.apply_custom_rules(&body_no_secrets);
+        for (rule_name, raw_match) in custom_hits {
+            masked_paths.push(MaskedFieldRecord {
+                path: "$".to_string(),
+                strategy: format!("custom_regex:{rule_name}"),
+            });
+            raw_tokens_seen.push(raw_match);
+        }
+        let masked = engine.mask_free_text(&custom_body);
+        if masked != custom_body {
             masked_paths.push(MaskedFieldRecord {
                 path: "$".to_string(),
                 strategy: "text_redact".to_string(),
@@ -311,9 +327,17 @@ fn scrub_json_value(
             });
 
             let strat = detected.unwrap_or(MaskStrategy::TextRedact);
-            match engine.mask_str(s, strat) {
+            let (after_custom, custom_hits) = mask_cfg.apply_custom_rules(s);
+            for (rule_name, raw_match) in custom_hits {
+                masked_paths.push(MaskedFieldRecord {
+                    path: path.to_string(),
+                    strategy: format!("custom_regex:{rule_name}"),
+                });
+                raw_tokens_seen.push(raw_match);
+            }
+            match engine.mask_str(&after_custom, strat) {
                 Some(masked) => {
-                    if masked != *s {
+                    if masked != after_custom {
                         masked_paths.push(MaskedFieldRecord {
                             path: path.to_string(),
                             strategy: strat.as_str().to_string(),

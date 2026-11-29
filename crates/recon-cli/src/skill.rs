@@ -54,6 +54,13 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
 14. **Transport Controls & Hot-Swappable Desktop Workspaces:**
    - `recon-wire` supports RFC 6265 Cookie Jar capture/injection, custom Root CA + mTLS client certs, HTTP/HTTPS `CONNECT` proxy + `no_proxy` bypass, and live UI/Desktop workspace switching (`recon ui` + Tauri v2 native folder picker).
    - CLI transport flags (`recon send`, `twin`, `test`, `flow`, `load`, `paginate`, `graphql`, `capsule reproduce`, `watch`, `auth`): `--proxy`, `--no-proxy`, `--ca-cert`, `--client-cert`, `--client-key`, `--cookies`, `--cookie-jar <PATH>`, `--no-network-config` (auto-inherits `.recon/network.json` when present).
+15. **Live Agent Governance, MCP 2.0 Resources/Prompts, Setup & Diagnostics:**
+   - MCP 2.0 resources (`recon://workspace`, `recon://runs/latest`, `recon://routes`, `recon://drift/latest`, `recon://activity/recent`, `recon://airlock/config`) and prompts (`debug-failing-endpoint`, `review-api-drift`, `generate-contract-tests`).
+   - Human-in-the-Loop approvals (`agent_policy.require_approval_for_mutations` / `require_approval_envs`): MCP mutating tool calls pause in SQLite WAL (`agent_approvals`) until approved/denied in `recon ui` or timed out.
+   - Setup & diagnostics: `recon setup-mcp --client claude|cursor|windsurf|zed|vscode [--write]` and `recon doctor [--format agent|json]`.
+16. **Compliance Audit Bundles, Custom Airlock Regex & Git Branch Diffs:**
+   - `recon airlock audit [--html audit.html] [--json audit.json]` exports Zero-PII single-file HTML/JSON Compliance Audit Reports covering `[[custom_rules]]` regex redactions, SHA-256 receipts, and MCP governance events.
+   - `recon diff-branch <base_ref> [--markdown] [--fail-on-breaking]` runs read-only `git ls-tree`/`git show` diffs across `.http` endpoints, ODCS/OpenAPI contracts, and env variable keys without touching the working tree.
 
 ## Safety Contract
 

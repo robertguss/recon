@@ -890,3 +890,80 @@ fn cli_setup_mcp_and_doctor_commands() {
     let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
     assert_eq!(doc_json["healthy"], true);
 }
+
+#[test]
+fn cli_airlock_audit_and_diff_branch_commands() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "ci@recon.local"]);
+    git(&["config", "user.name", "Recon CI"]);
+
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(root)
+        .args(["init", "--demo", "--format", "json"])
+        .assert()
+        .success();
+
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "initial demo workspace"]);
+    git(&["branch", "-M", "main"]);
+    git(&["checkout", "-b", "feature/remove-endpoint"]);
+
+    // Export Airlock audit bundle as HTML and JSON.
+    let html_out = root.join(".recon/audit.html");
+    let json_out = root.join(".recon/audit.json");
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(root)
+        .args(["airlock", "audit", "--html"])
+        .arg(&html_out)
+        .args(["--json"])
+        .arg(&json_out)
+        .args(["--format", "json"])
+        .assert()
+        .success();
+    assert!(
+        std::fs::read_to_string(&html_out)
+            .unwrap()
+            .contains("Recon Airlock Compliance Audit Bundle")
+    );
+    let audit_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert!(audit_json["salt_fingerprint"].is_string());
+
+    // Simulate removing all requests in feature branch -> breaking change vs main.
+    std::fs::write(
+        root.join("collections/campus-demo.http"),
+        "### Health\n# @name Health\nGET {{base_url}}/health\n",
+    )
+    .unwrap();
+
+    let diff_out = recon_cmd()
+        .args(["--workspace"])
+        .arg(root)
+        .args(["diff-branch", "main", "--markdown", "--fail-on-breaking"])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(stdout.contains("Recon Branch API Diff"));
+    assert!(stdout.contains("BREAKING"));
+}

@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  GitBranch,
   GitMerge,
   Globe,
   Import,
@@ -32,6 +33,7 @@ interface TopBarProps {
   onOpenSettings?: () => void;
   pendingApprovalsCount?: number;
   onOpenAgentDrawer?: () => void;
+  onOpenGitSync?: () => void;
   environments: string[];
   activeEnv: string;
   onSelectEnv: (env: string) => void;
@@ -62,6 +64,7 @@ export function TopBar({
   onOpenSettings,
   pendingApprovalsCount = 0,
   onOpenAgentDrawer,
+  onOpenGitSync,
   environments,
   activeEnv,
   onSelectEnv,
@@ -422,6 +425,24 @@ export function TopBar({
                 {pendingApprovalsCount}
               </span>
             )}
+          </button>
+        )}
+
+        {onOpenGitSync && (
+          <button
+            type="button"
+            aria-label="Git Sync & Branch Diff"
+            onClick={onOpenGitSync}
+            className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+            style={{
+              background: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            title="Git Branch Status & API Branch Diff"
+          >
+            <GitBranch className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Git</span>
           </button>
         )}
 

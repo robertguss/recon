@@ -144,6 +144,18 @@ impl ServerState {
             .clone()
     }
 
+    /// Hot-reloads the runtime Airlock `mask.toml` configuration and masking engine.
+    pub fn update_mask_config(&self, config: MaskConfig) {
+        let engine = MaskEngine::new(
+            &self.salt,
+            config.email_domain.as_deref(),
+            config.date_shift_days.unwrap_or(30),
+        );
+        let mut guard = self.ctx.write().unwrap_or_else(PoisonError::into_inner);
+        guard.mask_config = config;
+        guard.mask_engine = engine;
+    }
+
     /// Current configured HTTP/TLS/Proxy/Cookie wire client.
     #[must_use]
     pub fn wire(&self) -> WireClient {
@@ -616,6 +628,20 @@ pub fn build_router(state: ServerState) -> Router {
         .route(
             "/api/v1/agent/approvals/{id}/decide",
             post(routes::decide_agent_approval_handler),
+        )
+        .route(
+            "/api/v1/airlock/config",
+            get(routes::get_airlock_config_handler).post(routes::save_airlock_config_handler),
+        )
+        .route(
+            "/api/v1/airlock/rule-preview",
+            post(routes::preview_airlock_handler),
+        )
+        .route("/api/v1/airlock/audit", get(routes::airlock_audit_handler))
+        .route("/api/v1/git/status", get(routes::git_status_handler))
+        .route(
+            "/api/v1/git/diff-branch",
+            get(routes::git_diff_branch_handler),
         )
         .route(
             "/_sandbox/oauth/authorize",

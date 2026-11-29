@@ -20,9 +20,13 @@ inputs:
     required: false
     default: 'local'
   mode:
-    description: 'Execution mode: test, drift, or both.'
+    description: 'Execution mode: test, drift, branch-diff, both (test+drift), or all.'
     required: false
     default: 'test'
+  base-ref:
+    description: 'Optional Git base ref (e.g. origin/main) for read-only branch API diffing.'
+    required: false
+    default: ''
   filter:
     description: 'Optional request/collection substring filter passed to `recon test`.'
     required: false
@@ -66,6 +70,9 @@ outputs:
   markdown-summary-path:
     description: 'Generated Markdown step summary file path (if test mode ran).'
     value: ${{ steps.run.outputs.markdown-summary-path }}
+  branch-diff-summary-path:
+    description: 'Generated Markdown branch diff report path (if branch-diff mode ran).'
+    value: ${{ steps.run.outputs.branch-diff-summary-path }}
 
 runs:
   using: 'composite'
@@ -164,6 +171,7 @@ runs:
         INPUT_WORKSPACE: ${{ inputs.workspace }}
         INPUT_ENV: ${{ inputs.env }}
         INPUT_MODE: ${{ inputs.mode }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
         INPUT_FILTER: ${{ inputs.filter }}
         INPUT_DATA: ${{ inputs.data }}
         INPUT_OPENAPI_SPEC: ${{ inputs.openapi-spec }}
@@ -178,8 +186,9 @@ runs:
         WS="${INPUT_WORKSPACE:-.}"
         TEST_RC=0
         DRIFT_RC=0
+        DIFF_RC=0
 
-        if [ "${MODE}" = "test" ] || [ "${MODE}" = "both" ]; then
+        if [ "${MODE}" = "test" ] || [ "${MODE}" = "both" ] || [ "${MODE}" = "all" ]; then
           SUMMARY_FILE="${RUNNER_TEMP}/recon-summary.md"
           TEST_ARGS=(--workspace "${WS}" test --env "${INPUT_ENV:-local}")
           if [ -n "${INPUT_JUNIT:-}" ]; then
@@ -206,7 +215,7 @@ runs:
           fi
         fi
 
-        if [ "${MODE}" = "drift" ] || [ "${MODE}" = "both" ]; then
+        if [ "${MODE}" = "drift" ] || [ "${MODE}" = "both" ] || [ "${MODE}" = "all" ]; then
           DRIFT_ARGS=(--workspace "${WS}" drift)
           if [ "${INPUT_FAIL_ON_BREAKING:-true}" = "true" ]; then
             DRIFT_ARGS+=(--fail-on-breaking)
@@ -220,9 +229,27 @@ runs:
           DRIFT_RC=$?
         fi
 
+        if [ "${MODE}" = "branch-diff" ] || [ "${MODE}" = "all" ] || [ -n "${INPUT_BASE_REF:-}" ]; then
+          BASE_REF="${INPUT_BASE_REF:-origin/main}"
+          BRANCH_MD_FILE="${RUNNER_TEMP}/recon-branch-diff.md"
+          DIFF_ARGS=(--workspace "${WS}" diff-branch "${BASE_REF}" --markdown)
+          if [ "${INPUT_FAIL_ON_BREAKING:-true}" = "true" ]; then
+            DIFF_ARGS+=(--fail-on-breaking)
+          fi
+          recon "${DIFF_ARGS[@]}" > "${BRANCH_MD_FILE}"
+          DIFF_RC=$?
+          if [ -f "${BRANCH_MD_FILE}" ]; then
+            cat "${BRANCH_MD_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+            echo "branch-diff-summary-path=${BRANCH_MD_FILE}" >> "${GITHUB_OUTPUT}"
+          fi
+        fi
+
         if [ "${TEST_RC}" -ne 0 ]; then
           exit "${TEST_RC}"
         fi
         if [ "${DRIFT_RC}" -ne 0 ]; then
           exit "${DRIFT_RC}"
+        fi
+        if [ "${DIFF_RC}" -ne 0 ]; then
+          exit "${DIFF_RC}"
         fi

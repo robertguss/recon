@@ -157,9 +157,14 @@ recon --no-network-config send "List Students"
 
 ---
 
-## Workspace Crates Architecture (Phases 1–8)
+## Workspace Crates Architecture (Phases 1–12)
 
 All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV `1.90`, and zero panics across FFI/network boundaries.
+
+### Highlights from Phases 10–12
+- **Daily-Driver Workbench:** Visual Workspace & Environment editor (including host-scoped secrets), Sidebar request Duplicate / Inline Rename / Delete, secret-redacted multi-language Code Snippet drawer, Multipart binary file uploads, Binary Image (`<img>`) / PDF (`<iframe>`) / paginated 256B `Hex` previews, and pure-Rust **gRPC Server Reflection** (`v1` + `v1alpha`).
+- **Live Agent Governance & MCP 2.0:** Real-time Human-in-the-Loop Approve/Deny gate in SQLite WAL + `/ws` UI drawer, 6 MCP 2.0 resources (`recon://routes`, `recon://drift/latest`, `recon://activity/recent`, `recon://airlock/config`), 3 workflow prompts, plus one-command `recon setup-mcp` and `recon doctor`.
+- **Team Compliance & Branch Intelligence:** `[[custom_rules]]` regex redaction studio + single-file HTML/JSON Compliance Audit Bundles (`recon airlock audit`), read-only Git branch API diffing (`recon diff-branch origin/main --markdown --fail-on-breaking`), and Git Sync UI.
 
 | Crate | Purpose |
 | :--- | :--- |

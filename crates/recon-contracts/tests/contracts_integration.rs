@@ -658,3 +658,117 @@ fn openapi_31_export_airlocks_pii_roundtrips_and_validates_live_responses() {
     assert_eq!(sarif["$schema"], SARIF_SCHEMA_URL);
     assert_eq!(sarif["version"], "2.1.0");
 }
+
+#[test]
+fn branch_diff_detects_breaking_endpoint_and_contract_changes_read_only() {
+    use recon_contracts::{compute_branch_diff, read_git_status, render_branch_diff_markdown};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "test@recon.local"]);
+    git(&["config", "user.name", "Recon Test"]);
+
+    std::fs::create_dir_all(root.join("collections")).unwrap();
+    std::fs::create_dir_all(root.join("environments")).unwrap();
+    std::fs::create_dir_all(root.join("contracts")).unwrap();
+
+    std::fs::write(
+        root.join(".recon.toml"),
+        "name = \"GitDiffWS\"\ndefault_env = \"local\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("environments/local.toml"),
+        "base_url = \"http://127.0.0.1:8787/_sandbox/local\"\nLEGACY_KEY = \"abc\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("collections/api.http"),
+        "### List Students\n# @name List Students\nGET {{base_url}}/v1/students\n\n### Delete Student\n# @name Delete Student\nDELETE {{base_url}}/v1/students/1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("contracts/students.odcs.yaml"),
+        "apiVersion: v3.0.2\nkind: DataContract\nid: stu-contract\nname: students\nversion: 1.0.0\nschema:\n  - name: Student\n    properties:\n      - name: id\n        logicalType: string\n        required: true\n      - name: email\n        logicalType: string\n        required: true\n",
+    )
+    .unwrap();
+
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "base commit"]);
+    git(&["branch", "-M", "main"]);
+    git(&["checkout", "-b", "feature/breaking"]);
+
+    // Modify working tree: remove Delete Student, add Get Profile, drop LEGACY_KEY & add FEATURE_FLAG,
+    // remove `email` and change `id` from string -> integer in ODCS.
+    std::fs::write(
+        root.join("environments/local.toml"),
+        "base_url = \"http://127.0.0.1:8787/_sandbox/local\"\nFEATURE_FLAG = \"on\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("collections/api.http"),
+        "### List Students\n# @name List Students\nGET {{base_url}}/v1/students\n\n### Get Profile\n# @name Get Profile\nGET {{base_url}}/v1/profile\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("contracts/students.odcs.yaml"),
+        "apiVersion: v3.0.2\nkind: DataContract\nid: stu-contract\nname: students\nversion: 1.1.0\nschema:\n  - name: Student\n    properties:\n      - name: id\n        logicalType: integer\n        required: true\n",
+    )
+    .unwrap();
+
+    let status_before = read_git_status(root);
+    assert!(status_before.is_git_repo);
+    assert_eq!(status_before.branch, "feature/breaking");
+    assert!(!status_before.dirty_files.is_empty());
+
+    let diff = compute_branch_diff(root, "main").unwrap();
+    assert!(
+        diff.breaking_count >= 3,
+        "expected breaking changes: {diff:?}"
+    );
+    assert!(diff.warning_count >= 1);
+    assert!(diff.non_breaking_count >= 2);
+    assert!(
+        diff.endpoint_changes
+            .iter()
+            .any(|c| c.kind == "removed" && c.name == "Delete Student")
+    );
+    assert!(
+        diff.endpoint_changes
+            .iter()
+            .any(|c| c.kind == "added" && c.name == "Get Profile")
+    );
+    assert!(
+        diff.contract_changes
+            .iter()
+            .any(|c| c.target == "Student.email" && c.detail.contains("removed"))
+    );
+
+    let md = render_branch_diff_markdown(&diff);
+    assert!(md.contains("BREAKING"));
+    assert!(md.contains("Delete Student"));
+    // Never leaks environment variable values.
+    assert!(!md.contains("abc"));
+    assert!(!md.contains("\"on\""));
+
+    // Working tree branch & dirty status remain completely untouched.
+    let status_after = read_git_status(root);
+    assert_eq!(status_after, status_before);
+}

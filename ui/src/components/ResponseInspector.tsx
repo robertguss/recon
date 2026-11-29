@@ -62,6 +62,7 @@ interface ResponseInspectorProps {
   editorUriTemplate: string;
   onRefreshDrift: () => Promise<void>;
   onOpenCapsule: () => void;
+  onOpenAirlockStudio?: () => void;
   onToggleBaseline: (runId: string, flag: boolean) => void;
   onIgnoreVolatile: (pattern: string) => void;
   onFirewallBlocked: (violations: SecretViolation[]) => void;
@@ -86,6 +87,7 @@ export function ResponseInspector({
   editorUriTemplate,
   onRefreshDrift,
   onOpenCapsule,
+  onOpenAirlockStudio,
   onToggleBaseline,
   onIgnoreVolatile,
   onFirewallBlocked,
@@ -584,7 +586,9 @@ export function ResponseInspector({
             />
           ) : null
         )}
-        {activeTab === 'airlock' && airlock && <AirlockView airlock={airlock} />}
+        {activeTab === 'airlock' && airlock && (
+          <AirlockView airlock={airlock} onOpenStudio={onOpenAirlockStudio} />
+        )}
         {activeTab === 'load' && (
           <LoadLabView
             request={request}

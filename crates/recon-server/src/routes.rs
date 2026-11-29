@@ -14,7 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
 use recon_airlock::{
-    AirlockError, inspect_outbound, override_once, scrub_response_for_ai, scrub_text_secrets,
+    AirlockError, MaskConfig, MaskEngine, inspect_outbound, override_once,
+    render_compliance_audit_html, scrub_response_for_ai, scrub_text_secrets,
 };
 use recon_auth::{
     AuthError, AwsSigV4Input, HmacInput, OAuth2TokenParams, TokenMeta, TokenStore,
@@ -23,10 +24,11 @@ use recon_auth::{
     vault_set_secret, vault_status,
 };
 use recon_contracts::{
-    BugCapsule, compute_three_way_drift, export_capsule, export_openapi_31,
-    infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc, render_capsule_markdown,
-    render_drift_sarif, replay_capsule, serialize_odcs_yaml, serialize_openapi_yaml,
-    validate_json_against_odcs, validate_response_against_openapi, verify_capsule,
+    BugCapsule, compute_branch_diff, compute_three_way_drift, export_capsule, export_openapi_31,
+    infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc, read_git_status,
+    render_branch_diff_markdown, render_capsule_markdown, render_drift_sarif, replay_capsule,
+    serialize_odcs_yaml, serialize_openapi_yaml, validate_json_against_odcs,
+    validate_response_against_openapi, verify_capsule,
 };
 use recon_core::codegen::{CodeGenLang, generate_code};
 use recon_core::diff::compute_semantic_diff;
@@ -661,6 +663,185 @@ pub async fn decide_agent_approval_handler(
         approval: Box::new(approval.clone()),
     });
     Ok(Json(json!({ "approval": approval })))
+}
+
+pub async fn get_airlock_config_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let ws = load_workspace(&state)?;
+    let ctx = state.context();
+    let rel_path = ws
+        .config
+        .mask_config
+        .unwrap_or_else(|| "mask.toml".to_string());
+    Ok(Json(json!({
+        "salt_fingerprint": ctx.mask_engine.salt_fingerprint(),
+        "path": rel_path,
+        "config": ctx.mask_config,
+    })))
+}
+
+pub async fn save_airlock_config_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(config): Json<MaskConfig>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    config
+        .validate()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let mut ws = load_workspace(&state)?;
+    let rel_path = if let Some(existing) = ws.config.mask_config.clone() {
+        existing
+    } else {
+        ws.config.mask_config = Some("mask.toml".to_string());
+        ws.save_config()
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        "mask.toml".to_string()
+    };
+    let abs_path = state.workspace_root().join(&rel_path);
+    config
+        .save(&abs_path)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    state.update_mask_config(config.clone());
+    let fp = state.context().mask_engine.salt_fingerprint();
+    Ok(Json(json!({
+        "saved": true,
+        "path": rel_path,
+        "salt_fingerprint": fp,
+        "config": config,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AirlockRulePreviewBody {
+    pub sample: String,
+    #[serde(default)]
+    pub config: Option<MaskConfig>,
+    #[serde(default)]
+    pub table_hint: Option<String>,
+}
+
+pub async fn preview_airlock_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<AirlockRulePreviewBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let cfg = payload.config.unwrap_or_else(|| state.mask_config());
+    cfg.validate()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let engine = MaskEngine::new(
+        &state.salt,
+        cfg.email_domain.as_deref(),
+        cfg.date_shift_days.unwrap_or(30),
+    );
+    let hint = payload.table_hint.as_deref().unwrap_or("preview");
+    let out = scrub_response_for_ai(&[], &payload.sample, &engine, &cfg, &[], hint, None);
+    Ok(Json(json!({ "airlock": out })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct AirlockAuditQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub download: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn airlock_audit_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<AirlockAuditQuery>,
+) -> std::result::Result<Response, ApiError> {
+    let ws = load_workspace(&state)?;
+    let ctx = state.context();
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let bundle = ctx
+        .flight
+        .export_compliance_audit(
+            &ws.config.name,
+            &ctx.mask_engine.salt_fingerprint(),
+            ctx.mask_config,
+            limit,
+        )
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let wants_html = query
+        .format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("html"));
+    let wants_download = matches!(
+        query.download.as_deref(),
+        Some(v) if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
+    );
+
+    if wants_html {
+        let html = render_compliance_audit_html(&bundle);
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'",
+            );
+        if wants_download {
+            builder = builder.header(
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"recon-compliance-audit.html\"",
+            );
+        }
+        return builder
+            .body(axum::body::Body::from(html))
+            .map_err(|e| ApiError::Internal(e.to_string()));
+    }
+
+    let body =
+        serde_json::to_string_pretty(&bundle).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if wants_download {
+        builder = builder.header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"recon-compliance-audit.json\"",
+        );
+    }
+    builder
+        .body(axum::body::Body::from(body))
+        .map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+pub async fn git_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let status = read_git_status(&state.workspace_root());
+    Ok(Json(json!({ "git": status })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct GitDiffBranchQuery {
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+pub async fn git_diff_branch_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<GitDiffBranchQuery>,
+) -> ApiResult<Value> {
+    let base_ref = query
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let report = compute_branch_diff(&state.workspace_root(), base_ref)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let markdown = render_branch_diff_markdown(&report);
+    Ok(Json(json!({
+        "report": report,
+        "markdown": markdown,
+    })))
 }
 
 pub async fn delete_environment(

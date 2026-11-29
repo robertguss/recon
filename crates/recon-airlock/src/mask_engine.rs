@@ -72,8 +72,27 @@ impl MaskStrategy {
     }
 }
 
+/// Custom team regex masking rule configured via `[[custom_rules]]` in `mask.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRegexRule {
+    /// Short identifier recorded on Compliance Receipts (`custom_regex:<name>`).
+    pub name: String,
+    /// Rust regex pattern scanned across headers, JSON string fields, and text bodies.
+    pub pattern: String,
+    /// Replacement text substituted for matches.
+    #[serde(default = "default_custom_replacement")]
+    pub replacement: String,
+    /// Optional human/compliance description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_custom_replacement() -> String {
+    "[REDACTED]".to_string()
+}
+
 /// Optional `mask.toml` configuration shared directly with `maskkeel`.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct MaskConfig {
     /// Target synthetic domain (`example.edu` by default in `maskkeel`).
     #[serde(default)]
@@ -87,6 +106,9 @@ pub struct MaskConfig {
     /// Per-table/endpoint overrides (`[tables."students"]`).
     #[serde(default)]
     pub tables: IndexMap<String, IndexMap<String, MaskStrategy>>,
+    /// Team-specific regex rules (`[[custom_rules]]`) enforced across every AI boundary.
+    #[serde(default)]
+    pub custom_rules: Vec<CustomRegexRule>,
 }
 
 impl MaskConfig {
@@ -96,10 +118,87 @@ impl MaskConfig {
             path: path.display().to_string(),
             message: e.to_string(),
         })?;
-        toml::from_str(&raw).map_err(|e| AirlockError::Config {
+        let cfg: Self = toml::from_str(&raw).map_err(|e| AirlockError::Config {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates all configured custom regex patterns before saving or enabling.
+    pub fn validate(&self) -> Result<()> {
+        for rule in &self.custom_rules {
+            if rule.name.trim().is_empty() {
+                return Err(AirlockError::Config {
+                    path: "mask.toml".to_string(),
+                    message: "custom rule `name` cannot be empty".to_string(),
+                });
+            }
+            if rule.pattern.trim().is_empty() {
+                return Err(AirlockError::Config {
+                    path: "mask.toml".to_string(),
+                    message: format!("custom rule `{}` has empty regex pattern", rule.name),
+                });
+            }
+            Regex::new(&rule.pattern).map_err(|e| AirlockError::Config {
+                path: "mask.toml".to_string(),
+                message: format!("invalid regex in custom rule `{}`: {e}", rule.name),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Atomically persists this `MaskConfig` back to `mask.toml` after validating custom rules.
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| AirlockError::Config {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+        }
+        let body = toml::to_string_pretty(self).map_err(|e| AirlockError::Config {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, format!("{body}\n")).map_err(|e| AirlockError::Config {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        std::fs::rename(&tmp, path).map_err(|e| AirlockError::Config {
             path: path.display().to_string(),
             message: e.to_string(),
         })
+    }
+
+    /// Applies any configured `[[custom_rules]]` against `text`, returning scrubbed output
+    /// plus `(rule_name, matched_raw_value)` hits for zero-leak verification.
+    #[must_use]
+    pub fn apply_custom_rules(&self, text: &str) -> (String, Vec<(String, String)>) {
+        if self.custom_rules.is_empty() || text.is_empty() {
+            return (text.to_string(), Vec::new());
+        }
+        let mut out = text.to_string();
+        let mut hits = Vec::new();
+        for rule in &self.custom_rules {
+            let Ok(re) = Regex::new(&rule.pattern) else {
+                continue;
+            };
+            if re.is_match(&out) {
+                for m in re.find_iter(&out) {
+                    let s = m.as_str().to_string();
+                    if s.len() >= 4 {
+                        hits.push((rule.name.clone(), s));
+                    }
+                }
+                out = re.replace_all(&out, rule.replacement.as_str()).into_owned();
+            }
+        }
+        (out, hits)
     }
 
     /// Resolves an explicit field masking rule if configured.

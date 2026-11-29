@@ -973,3 +973,68 @@ export interface AgentApprovalRecord {
   decided_at_utc?: string | null;
   decision_note?: string | null;
 }
+
+export interface CustomRegexRule {
+  name: string;
+  pattern: string;
+  replacement: string;
+  description?: string | null;
+}
+
+export interface MaskConfig {
+  email_domain?: string | null;
+  date_shift_days?: number | null;
+  columns: Record<string, string>;
+  tables: Record<string, Record<string, string>>;
+  custom_rules: CustomRegexRule[];
+}
+
+export interface AirlockConfigResponse {
+  salt_fingerprint: string;
+  path: string;
+  config: MaskConfig;
+}
+
+export interface GitRepoStatus {
+  is_git_repo: boolean;
+  branch: string;
+  head_short?: string | null;
+  dirty_files: string[];
+}
+
+export type BranchChangeSeverity = 'breaking' | 'warning' | 'non_breaking';
+
+export interface EndpointBranchChange {
+  kind: string;
+  method: string;
+  url: string;
+  name: string;
+  severity: BranchChangeSeverity;
+  detail: string;
+}
+
+export interface ContractBranchChange {
+  file: string;
+  target: string;
+  severity: BranchChangeSeverity;
+  detail: string;
+}
+
+export interface EnvVarBranchChange {
+  env: string;
+  key: string;
+  status: string;
+  severity: BranchChangeSeverity;
+}
+
+export interface BranchDiffReport {
+  base_ref: string;
+  current_branch: string;
+  head_short?: string | null;
+  breaking_count: number;
+  warning_count: number;
+  non_breaking_count: number;
+  endpoint_changes: EndpointBranchChange[];
+  contract_changes: ContractBranchChange[];
+  env_changes: EnvVarBranchChange[];
+}

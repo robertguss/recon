@@ -3,8 +3,8 @@ use clap::{Args, Parser, Subcommand};
 use indexmap::IndexMap;
 use owo_colors::OwoColorize;
 use recon_airlock::{
-    AirlockError, MaskConfig, MaskEngine, SecretViolation, inspect_outbound, scrub_response_for_ai,
-    scrub_text_secrets,
+    AirlockError, MaskConfig, MaskEngine, SecretViolation, inspect_outbound,
+    render_compliance_audit_html, scrub_response_for_ai, scrub_text_secrets,
 };
 use recon_auth::{
     AuthError, AwsSigV4Input, HmacInput, OAuth2TokenParams, TokenStore, acquire_client_credentials,
@@ -13,10 +13,11 @@ use recon_auth::{
     vault_add_recipient, vault_delete_secret, vault_list_metadata, vault_set_secret, vault_status,
 };
 use recon_contracts::{
-    BugCapsule, compute_three_way_drift, export_capsule, export_openapi_31,
-    infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc, render_capsule_markdown,
-    render_drift_sarif, replay_capsule, serialize_odcs_yaml, serialize_openapi_yaml,
-    validate_json_against_odcs, validate_response_against_openapi, verify_capsule,
+    BranchChangeSeverity, BugCapsule, compute_branch_diff, compute_three_way_drift, export_capsule,
+    export_openapi_31, infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc,
+    render_branch_diff_markdown, render_capsule_markdown, render_drift_sarif, replay_capsule,
+    serialize_odcs_yaml, serialize_openapi_yaml, validate_json_against_odcs,
+    validate_response_against_openapi, verify_capsule,
 };
 use recon_core::codegen::{CodeGenLang, generate_code};
 use recon_core::diff::compute_semantic_diff;
@@ -290,6 +291,8 @@ enum Commands {
     SetupMcp(SetupMcpArgs),
     /// Diagnose local `.recon.toml`, `.http` collections, Airlock rules, Flight DB ledger & sockets.
     Doctor(DoctorArgs),
+    /// Compare `.http` endpoints, ODCS/OpenAPI contracts, and env keys against a base Git ref.
+    DiffBranch(DiffBranchArgs),
 }
 
 #[derive(Args)]
@@ -453,6 +456,31 @@ struct AirlockArgs {
 enum AirlockSubcommand {
     /// Verify the SHA-256 Flight Recorder ledger hash chain and print active salt fingerprint.
     Verify,
+    /// Export a portable, Zero-PII HTML and/or JSON Compliance Audit Bundle.
+    Audit {
+        /// Optional output path for self-contained single-file HTML report.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Optional output path for structured JSON Compliance Audit Bundle.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Maximum number of recent runs and governance events to include.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+}
+
+#[derive(Args)]
+struct DiffBranchArgs {
+    /// Base Git ref to compare against (e.g. `origin/main`, `main`, `HEAD~1`).
+    #[arg(default_value = "main")]
+    base_ref: String,
+    /// Render GitHub PR Markdown report instead of human summary.
+    #[arg(long)]
+    markdown: bool,
+    /// Exit with code 1 when breaking endpoint or schema changes are detected.
+    #[arg(long)]
+    fail_on_breaking: bool,
 }
 
 #[derive(Args)]
@@ -1072,6 +1100,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Skill(args) => cmd_skill(args),
         Commands::SetupMcp(args) => cmd_setup_mcp(&cli.workspace, args, fmt),
         Commands::Doctor(args) => cmd_doctor(&cli.workspace, &cli.salt, args, fmt).await,
+        Commands::DiffBranch(args) => cmd_diff_branch(&cli.workspace, args, fmt),
     }
 }
 
@@ -2221,6 +2250,110 @@ async fn cmd_airlock(
                 ExitCode::from(1)
             })
         }
+        AirlockSubcommand::Audit { html, json, limit } => {
+            let ws = Workspace::load(root)?;
+            let mask_cfg = load_mask_config(&ws);
+            let engine = MaskEngine::new(
+                salt,
+                mask_cfg.email_domain.as_deref(),
+                mask_cfg.date_shift_days.unwrap_or(30),
+            );
+            let flight = FlightStore::open(ws.flight_db_path())?;
+            let bundle = flight
+                .export_compliance_audit(
+                    &ws.config.name,
+                    &engine.salt_fingerprint(),
+                    mask_cfg,
+                    limit,
+                )
+                .await?;
+            flight.close().await?;
+
+            if let Some(json_path) = &json {
+                if let Some(parent) = json_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(json_path, serde_json::to_string_pretty(&bundle)?)?;
+            }
+            if let Some(html_path) = &html {
+                if let Some(parent) = html_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(html_path, render_compliance_audit_html(&bundle))?;
+            }
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&bundle)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Airlock Compliance Audit: {} runs ({} zero-leak verified), {} masked fields, {} agent events",
+                        bundle.runs_total,
+                        bundle.zero_leak_verified_runs,
+                        bundle.total_fields_masked,
+                        bundle.recent_agent_activity.len()
+                    );
+                    if let Some(p) = &html {
+                        println!("  HTML report: {}", p.display());
+                    }
+                    if let Some(p) = &json {
+                        println!("  JSON bundle: {}", p.display());
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_diff_branch(root: &Path, args: DiffBranchArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let report = compute_branch_diff(root, &args.base_ref)?;
+    if fmt == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if args.markdown {
+        print!("{}", render_branch_diff_markdown(&report));
+    } else {
+        println!(
+            "Recon Branch Diff: `{}` -> `{}` (breaking: {}, warnings: {}, added: {})",
+            report.base_ref,
+            report.current_branch,
+            report.breaking_count,
+            report.warning_count,
+            report.non_breaking_count
+        );
+        for c in &report.endpoint_changes {
+            let tag = match c.severity {
+                BranchChangeSeverity::Breaking => "BREAKING",
+                BranchChangeSeverity::Warning => "WARN",
+                BranchChangeSeverity::NonBreaking => "ADDED",
+            };
+            println!(
+                "  [{tag}] {} {} ({}) — {}",
+                c.method, c.url, c.name, c.detail
+            );
+        }
+        for c in &report.contract_changes {
+            let tag = match c.severity {
+                BranchChangeSeverity::Breaking => "BREAKING",
+                BranchChangeSeverity::Warning => "WARN",
+                BranchChangeSeverity::NonBreaking => "ADDED",
+            };
+            println!("  [{tag}] {} `{}` — {}", c.file, c.target, c.detail);
+        }
+        for c in &report.env_changes {
+            println!("  [ENV:{}] {}: {}", c.status, c.env, c.key);
+        }
+    }
+
+    if args.fail_on_breaking && report.breaking_count > 0 {
+        Ok(ExitCode::from(1))
+    } else {
+        Ok(ExitCode::SUCCESS)
     }
 }
 

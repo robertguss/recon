@@ -161,7 +161,7 @@ jobs:
         run: |
           mkdir -p dist-artifacts
           find apps/desktop/src-tauri/target/release/bundle -type f \
-            \( -name '*.dmg' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' \) \
+            \( -name '*.dmg' -o -name 'Recon*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' \) \
             -exec cp -v {} dist-artifacts/ \;
 
       - uses: actions/upload-artifact@v7

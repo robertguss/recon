@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Phase 10 — Daily-Driver Craft & Protocol Completeness:**
+  - `recon-core`: Multipart binary base64 file uploads (`MultipartPart.is_base64`, safe Git-friendly `<binary-base64-omitted>` `.http` rendering), extended `AgentPolicy` approval-gate controls (`require_approval_for_mutations`, `approval_timeout_secs`, `require_approval_envs`, safe default `false`), and atomic `Workspace::save_config()`.
+  - `recon-flight`: Companion `run_blobs` SQLite table persisting raw binary responses (`image/*`, `application/pdf`, `application/octet-stream`, non-UTF-8 payloads).
+  - `recon-proto`: Pure-Rust **gRPC Server Reflection** (`grpc.reflection.v1` with automatic `v1alpha` fallback on `UNIMPLEMENTED`, transitive descriptor dependency loading) behind Outbound Secret Firewall, plus per-frame streaming latency capture (`stream_frames[].offset_ms`).
+  - `recon-server` & UI: Visual **Workspace Settings** (`Environments & Secrets`, `Workspace & Diff`, `Agent Governance`), Sidebar request CRUD (`Duplicate`, inline `Rename`, `Delete`), **Code Snippet Drawer** (`cURL`, `fetch`, Python, Rust, Go, HTTPie, Hurl), Multipart file upload picker, Binary response preview (`<img>`, PDF `<iframe>`, paginated 256-byte `Hex` viewer, `>512 KiB` safe truncation, `Download`), hardened `/api/v1/runs/{id}/body`, and `/_sandbox/local/v1/{badge.png,receipt.pdf}`.
+- **Phase 11 — Live Agent Governance, MCP 2.0 & Local Diagnostics:**
+  - `recon-flight` & `recon-mcp`: Persistent SQLite WAL `agent_activity` & `agent_approvals` tables, `PolicyDecision::RequireApproval` Human-in-the-Loop approval polling (`250ms` WAL poll, configurable timeout/expiration), MCP 2.0 `resources` (`recon://routes`, `recon://drift/latest`, `recon://activity/recent`, `recon://airlock/config`), and MCP `prompts` (`debug-failing-endpoint`, `review-api-drift`, `generate-contract-tests`).
+  - `recon-server` & UI: Real-time `/ws` WAL streaming (`agent_activity`, `agent_approval_requested`, `agent_approval_resolved`), `/api/v1/agent/{activity,approvals,approvals/{id}/decide}` endpoints, lazy **Agent Activity & Approval Drawer**, TopBar live pending badge, and top-level Human-in-the-Loop approval banner.
+  - `recon-cli`: `recon setup-mcp` (`claude`, `cursor`, `windsurf`, `zed`, `vscode`, `all`, safe non-destructive `--write`), `recon doctor [--format json]`, and `require_approval_for_mutations = true` on `recon init --demo`.
+- **Phase 12 — Team Compliance, Git-Native Branch Diff & Release Hygiene:**
+  - `recon-airlock`: Configurable `[[custom_rules]]` regex redaction patterns (`MaskConfig::validate`, `MaskConfig::save`, verified zero-leak tracking) and self-contained single-file HTML / structured JSON **Compliance Audit Bundles**.
+  - `recon-contracts` & `action.yml`: Read-only Git `diff-branch` engine (`compute_branch_diff`, `render_branch_diff_markdown`) using `git ls-tree`/`git show` in memory, `recon diff-branch`, `recon airlock audit`, and GitHub Action `base-ref` / `branch-diff` / `all` modes.
+  - `recon-server` & UI: Live hot-reloading Airlock config/preview/audit routes (`/api/v1/airlock/{config,rule-preview,audit}`), Git workspace routes (`/api/v1/git/{status,diff-branch}`), lazy **Airlock Rule Studio & Compliance Audit Modal**, and **Git Sync & Branch API Diff Modal**.
+
+### Fixed
+- `.github/workflows/release.yml`: Narrowed desktop AppImage bundle glob from `*.AppImage` to `Recon*.AppImage` so transient build artifacts are excluded cleanly.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

@@ -1,8 +1,14 @@
-import { CheckCircle2, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Settings2, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { AirlockOutput } from '../types';
 import { CodeEditor } from './CodeEditor';
 
-export function AirlockView({ airlock }: { airlock: AirlockOutput }) {
+export function AirlockView({
+  airlock,
+  onOpenStudio,
+}: {
+  airlock: AirlockOutput;
+  onOpenStudio?: () => void;
+}) {
   const { receipt } = airlock;
 
   return (
@@ -70,6 +76,21 @@ export function AirlockView({ airlock }: { airlock: AirlockOutput }) {
           <CheckCircle2 className="h-3 w-3" style={{ color: 'var(--airlock)' }} />
           Only this deterministic synthetic view is ever exposed to coding agents via recon mcp.
         </span>
+        {onOpenStudio && (
+          <button
+            type="button"
+            onClick={onOpenStudio}
+            className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] cursor-pointer"
+            style={{
+              background: 'var(--bg-surface)',
+              borderColor: 'rgba(38,181,206,0.35)',
+              color: 'var(--airlock)',
+            }}
+          >
+            <Settings2 className="h-3 w-3" />
+            <span>Rule Studio &amp; Audit</span>
+          </button>
+        )}
       </div>
     </div>
   );

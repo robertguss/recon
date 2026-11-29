@@ -1800,5 +1800,86 @@ async fn server_phase10_config_crud_and_binary_blobs() {
     let dec_json: Value = serde_json::from_str(&dec_res.body_text).unwrap();
     assert_eq!(dec_json["approval"]["status"], "approved");
 
+    // 6. Phase 12: Save custom Airlock regex rule -> live preview -> HTML audit export.
+    let (r_acfg, t_acfg) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/airlock/config"),
+            Some(json!({
+                "email_domain": "masked.example",
+                "date_shift_days": 14,
+                "columns": { "email": "email" },
+                "tables": {},
+                "custom_rules": [
+                    {
+                        "name": "campus_card",
+                        "pattern": "CARD-[0-9]{4}",
+                        "replacement": "[CARD_REDACTED]",
+                        "description": "Campus ID badge"
+                    }
+                ]
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let acfg_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_acfg, t_acfg).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(acfg_res.status, 200);
+
+    let (r_aprev, t_aprev) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/airlock/rule-preview"),
+            Some(json!({
+                "sample": "{\"card\":\"CARD-4321\",\"email\":\"alice@real.edu\"}"
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let aprev_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_aprev, t_aprev).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(aprev_res.status, 200);
+    assert!(aprev_res.body_text.contains("[CARD_REDACTED]"));
+    assert!(!aprev_res.body_text.contains("CARD-4321"));
+
+    let (r_audit, t_audit) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Get,
+            format!("{base}/api/v1/airlock/audit?format=html&download=1"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let audit_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_audit, t_audit).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_res.status, 200);
+    assert!(
+        audit_res
+            .body_text
+            .contains("Recon Airlock Compliance Audit Bundle")
+    );
+    assert!(audit_res.body_text.contains("campus_card"));
+
     running.task.abort();
 }

@@ -2,7 +2,9 @@ import type {
   AgentActivityRecord,
   AgentApprovalRecord,
   AgentPolicy,
+  AirlockConfigResponse,
   AirlockOutput,
+  BranchDiffReport,
   BugCapsule,
   CapsuleReplayResult,
   CapsuleVerification,
@@ -10,6 +12,7 @@ import type {
   ContractCheckReport,
   FlowRunReport,
   FlowSummary,
+  GitRepoStatus,
   GraphQlRequest,
   GraphQlResponse,
   GraphQlSchemaSummary,
@@ -21,6 +24,7 @@ import type {
   KeyValue,
   LoadConfig,
   LoadReport,
+  MaskConfig,
   MockPack,
   MockStatusResponse,
   OAuth2StatusResponse,
@@ -618,6 +622,34 @@ export const reconApi = {
       method: 'POST',
       body: JSON.stringify(note ? { approved, note } : { approved }),
     }),
+
+  airlockConfig: (): Promise<AirlockConfigResponse> => apiFetch('/api/v1/airlock/config'),
+
+  saveAirlockConfig: (
+    config: MaskConfig
+  ): Promise<AirlockConfigResponse & { saved: boolean }> =>
+    apiFetch('/api/v1/airlock/config', {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+
+  previewAirlockRule: (
+    sample: string,
+    config?: MaskConfig,
+    tableHint = 'preview'
+  ): Promise<{ airlock: AirlockOutput }> =>
+    apiFetch('/api/v1/airlock/rule-preview', {
+      method: 'POST',
+      body: JSON.stringify({ sample, config, table_hint: tableHint }),
+    }),
+
+  airlockAuditUrl: (format: 'html' | 'json' = 'html', download = true) =>
+    `/api/v1/airlock/audit?format=${format}${download ? '&download=1' : ''}`,
+
+  gitStatus: (): Promise<{ git: GitRepoStatus }> => apiFetch('/api/v1/git/status'),
+
+  gitDiffBranch: (baseRef = 'main'): Promise<{ report: BranchDiffReport; markdown: string }> =>
+    apiFetch(`/api/v1/git/diff-branch?base=${encodeURIComponent(baseRef)}`),
 };
 
 export interface LiveEventHandlers {

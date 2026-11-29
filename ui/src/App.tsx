@@ -18,6 +18,11 @@ const AgentActivityDrawer = lazy(() =>
     default: m.AgentActivityDrawer,
   })),
 );
+const AirlockStudioModal = lazy(() =>
+  import('./components/AirlockStudioModal').then((m) => ({
+    default: m.AirlockStudioModal,
+  })),
+);
 const AuthVaultModal = lazy(() =>
   import('./components/AuthVaultModal').then((m) => ({ default: m.AuthVaultModal })),
 );
@@ -29,6 +34,9 @@ const CodeSnippetDrawer = lazy(() =>
 );
 const FlowRunnerModal = lazy(() =>
   import('./components/FlowRunnerModal').then((m) => ({ default: m.FlowRunnerModal })),
+);
+const GitSyncModal = lazy(() =>
+  import('./components/GitSyncModal').then((m) => ({ default: m.GitSyncModal })),
 );
 const ImportModal = lazy(() =>
   import('./components/ImportModal').then((m) => ({ default: m.ImportModal })),
@@ -174,6 +182,8 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<WorkspaceSettingsTab>('environments');
   const [codeSnippetOpen, setCodeSnippetOpen] = useState(false);
   const [agentDrawerOpen, setAgentDrawerOpen] = useState(false);
+  const [airlockStudioOpen, setAirlockStudioOpen] = useState(false);
+  const [gitSyncOpen, setGitSyncOpen] = useState(false);
   const [agentActivity, setAgentActivity] = useState<AgentActivityRecord[]>([]);
   const [agentApprovals, setAgentApprovals] = useState<AgentApprovalRecord[]>([]);
   const [mockActive, setMockActive] = useState(false);
@@ -887,6 +897,16 @@ export function App() {
       run: () => setAgentDrawerOpen(true),
     },
     {
+      id: 'airlock-studio',
+      label: 'Open Airlock Rule Studio & Compliance Audit',
+      run: () => setAirlockStudioOpen(true),
+    },
+    {
+      id: 'git-sync',
+      label: 'Open Git Workspace Status & Branch Diff',
+      run: () => setGitSyncOpen(true),
+    },
+    {
       id: 'theme',
       label: `Switch to ${theme === 'dark' ? 'Light' : 'Obsidian Dark'} Theme`,
       run: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
@@ -925,6 +945,7 @@ export function App() {
         }}
         pendingApprovalsCount={pendingApprovals.length}
         onOpenAgentDrawer={() => setAgentDrawerOpen(true)}
+        onOpenGitSync={() => setGitSyncOpen(true)}
         environments={envs}
         activeEnv={activeEnv}
         onSelectEnv={setActiveEnv}
@@ -1103,6 +1124,7 @@ export function App() {
                 editorUriTemplate={editorUriTemplate}
                 onRefreshDrift={refreshDrift}
                 onOpenCapsule={() => setCapsuleOpen(true)}
+                onOpenAirlockStudio={() => setAirlockStudioOpen(true)}
                 onToggleBaseline={async (id, flag) => {
                   await reconApi.setBaseline(id, flag);
                   await handleSelectRun(id);
@@ -1231,6 +1253,16 @@ export function App() {
             onRefresh={refreshAgentGovernance}
             onClose={() => setAgentDrawerOpen(false)}
           />
+        )}
+        {airlockStudioOpen && (
+          <AirlockStudioModal
+            open={airlockStudioOpen}
+            onClose={() => setAirlockStudioOpen(false)}
+            onSaved={loadWorkspace}
+          />
+        )}
+        {gitSyncOpen && (
+          <GitSyncModal open={gitSyncOpen} onClose={() => setGitSyncOpen(false)} />
         )}
       </Suspense>
       <FirewallAlertModal

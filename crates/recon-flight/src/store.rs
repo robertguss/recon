@@ -1,7 +1,10 @@
 use crate::error::{FlightError, Result};
 use crate::schema::init_schema;
 use chrono::Utc;
-use recon_airlock::ComplianceReceipt;
+use recon_airlock::{
+    AuditAgentSummary, AuditRunSummary, ComplianceAuditBundle, ComplianceReceipt, MaskConfig,
+    build_compliance_audit_bundle,
+};
 use recon_core::{AssertionResult, HeaderEntry, ResponseSnapshot};
 use recon_wire::{TimingWaterfall, TlsCertInfo};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -770,6 +773,69 @@ impl FlightStore {
     /// Expires any `pending` approval whose `expires_at_utc` timestamp has elapsed.
     pub async fn expire_stale_approvals(&self) -> Result<usize> {
         self.call(DbCmd::ExpireStaleApprovals).await
+    }
+
+    /// Exports a Zero-PII Compliance Audit Bundle aggregating recent runs and MCP agent activity.
+    pub async fn export_compliance_audit(
+        &self,
+        workspace_name: &str,
+        salt_fingerprint: &str,
+        mask_config: MaskConfig,
+        limit: usize,
+    ) -> Result<ComplianceAuditBundle> {
+        let clamped = limit.clamp(1, 500);
+        let summaries = self
+            .list_runs(FlightQuery {
+                limit: clamped,
+                ..FlightQuery::default()
+            })
+            .await?;
+        let mut run_audits = Vec::with_capacity(summaries.len());
+        for s in summaries {
+            if let Some(rec) = self.get_run(&s.id).await? {
+                run_audits.push(AuditRunSummary {
+                    id: rec.id,
+                    ts_utc: rec.ts_utc,
+                    actor: match rec.actor {
+                        ActorKind::Human => "human".to_string(),
+                        ActorKind::Agent => "agent".to_string(),
+                        ActorKind::Cli => "cli".to_string(),
+                    },
+                    request_name: rec.request_name,
+                    env_name: rec.env_name,
+                    method: rec.method,
+                    url: rec.url,
+                    status: rec.status,
+                    receipt_hash: rec.airlock_receipt.receipt_hash,
+                    fields_masked: rec.airlock_receipt.fields_masked,
+                    secrets_scrubbed: rec.airlock_receipt.secrets_scrubbed,
+                    headers_stripped: rec.airlock_receipt.headers_stripped,
+                    verified_zero_leak: rec.airlock_receipt.verified_zero_leak,
+                });
+            }
+        }
+        let act_rows = self.list_agent_activity(clamped, None).await?;
+        let act_audits = act_rows
+            .into_iter()
+            .map(|a| AuditAgentSummary {
+                ts_utc: a.ts_utc,
+                tool_name: a.tool_name,
+                request_name: a.request_name,
+                method: a.method,
+                env_name: a.env_name,
+                decision: a.decision,
+                reason: a.reason,
+                airlock_redactions: a.airlock_redactions,
+            })
+            .collect();
+
+        Ok(build_compliance_audit_bundle(
+            workspace_name,
+            salt_fingerprint,
+            mask_config,
+            run_audits,
+            act_audits,
+        ))
     }
 
     /// Flushes WAL cleanly and shuts down the background DB worker.

@@ -304,6 +304,84 @@ test.describe('Recon End-to-End UI Suite', () => {
     await themeBtn.click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
+    // Phase 10: Workspace Settings modal
+    await page.getByRole('button', { name: 'Workspace Settings' }).click();
+    await expect(page.getByRole('dialog', { name: 'Workspace Settings' })).toBeVisible();
+    await page.getByRole('button', { name: 'Workspace & Diff' }).click();
+    await page.getByLabel('Workspace Name').fill('Phase12 E2E Studio');
+    await page.getByRole('button', { name: 'Save Workspace Config' }).click();
+    await expect(page.getByText(/Saved \.recon\.toml workspace settings/i)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog', { name: 'Workspace Settings' })).toBeHidden();
+
+    // Phase 10: Sidebar Duplicate & Delete
+    const listStudentsBtn = page.getByRole('button', { name: 'GET List Students', exact: true });
+    const listRow = listStudentsBtn.locator('..');
+    await listStudentsBtn.hover();
+    await listRow.getByRole('button', { name: 'Duplicate request' }).click();
+    const copyBtn = page.getByRole('button', {
+      name: 'GET List Students (Copy)',
+      exact: true,
+    });
+    await expect(copyBtn).toBeVisible();
+    await copyBtn.hover();
+    await copyBtn.locator('..').getByRole('button', { name: 'Delete request' }).click();
+    await expect(copyBtn).toBeHidden();
+
+    // Phase 10: Code Snippet Drawer
+    await listStudentsBtn.click();
+    await page.getByRole('button', { name: 'Code', exact: true }).click();
+    const snippetDialog = page.getByRole('dialog', { name: 'Export Code Snippet' });
+    await expect(snippetDialog).toBeVisible();
+    await expect(snippetDialog.locator('pre')).toContainText('curl');
+    await snippetDialog.getByRole('button', { name: 'JS fetch' }).click();
+    await expect(snippetDialog.locator('pre')).toContainText('fetch(');
+    await page.keyboard.press('Escape');
+    await expect(snippetDialog).toBeHidden();
+
+    // Phase 10: Binary PNG response preview & Hex dump
+    await page.getByRole('button', { name: 'New tab' }).click();
+    await page
+      .getByPlaceholder('https://api.example.com/v1/... or paste raw curl command')
+      .fill(`${baseUrl}/_sandbox/local/v1/badge.png`);
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await page.getByRole('button', { name: 'Pretty', exact: true }).click();
+    await expect(page.locator('img[alt="Response image preview"]')).toBeVisible();
+    await page.getByRole('button', { name: 'Hex', exact: true }).click();
+    await expect(page.getByText(/89 50 4e 47/i)).toBeVisible();
+
+    // Phase 11: Agent Activity & Approvals Drawer
+    await page.getByRole('button', { name: 'Agent Activity & Approvals' }).click();
+    await expect(
+      page.getByRole('dialog', { name: 'Agent Governance Activity & Approvals' })
+    ).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(
+      page.getByRole('dialog', { name: 'Agent Governance Activity & Approvals' })
+    ).toBeHidden();
+
+    // Phase 12: Airlock Rule Studio & Git Sync Modal
+    await page.getByRole('button', { name: /Command…/i }).click();
+    await page.getByText('Open Airlock Rule Studio & Compliance Audit').click();
+    const airlockDialog = page.getByRole('dialog', {
+      name: 'Airlock Rule Studio & Compliance Audit',
+    });
+    await expect(airlockDialog).toBeVisible();
+    await airlockDialog.getByRole('button', { name: 'Add Regex Rule' }).click();
+    await airlockDialog.getByRole('button', { name: 'Test Rules' }).click();
+    await expect(airlockDialog.locator('pre')).toContainText('[REDACTED:BADGE]');
+    await page.keyboard.press('Escape');
+    await expect(airlockDialog).toBeHidden();
+
+    await page.getByRole('button', { name: 'Git Sync & Branch Diff' }).click();
+    await expect(
+      page.getByRole('dialog', { name: 'Git Sync & Branch API Diff' })
+    ).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(
+      page.getByRole('dialog', { name: 'Git Sync & Branch API Diff' })
+    ).toBeHidden();
+
     expect(pageErrors).toEqual([]);
   });
 });
