@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cookie, Globe, Lock, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Cookie, Globe, Lock, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
 import { reconApi } from '../api/client';
 import type { NetworkSettings, NetworkSettingsResponse, StoredCookie } from '../types';
 
@@ -23,10 +23,12 @@ export function NetworkSettingsModal({
     ca_pem_path: '',
     client_cert_pem_path: '',
     client_key_pem_path: '',
+    insecure_skip_verify: false,
   });
   const [noProxyText, setNoProxyText] = useState('');
   const [mtlsConfigured, setMtlsConfigured] = useState(false);
   const [customCaConfigured, setCustomCaConfigured] = useState(false);
+  const [insecureTlsEnabled, setInsecureTlsEnabled] = useState(false);
   const [cookies, setCookies] = useState<StoredCookie[]>([]);
 
   const [cookieName, setCookieName] = useState('');
@@ -73,10 +75,12 @@ export function NetworkSettingsModal({
           ca_pem_path: netRes.settings.ca_pem_path ?? '',
           client_cert_pem_path: netRes.settings.client_cert_pem_path ?? '',
           client_key_pem_path: netRes.settings.client_key_pem_path ?? '',
+          insecure_skip_verify: Boolean(netRes.settings.insecure_skip_verify),
         });
         setNoProxyText((netRes.settings.proxy.no_proxy ?? []).join(', '));
         setMtlsConfigured(netRes.mtls_configured);
         setCustomCaConfigured(netRes.custom_ca_configured);
+        setInsecureTlsEnabled(Boolean(netRes.insecure_tls_enabled));
         setCookies(cookieRes.cookies);
         onUpdated?.(netRes);
       })
@@ -109,6 +113,7 @@ export function NetworkSettingsModal({
         ca_pem_path: settings.ca_pem_path?.trim() || null,
         client_cert_pem_path: settings.client_cert_pem_path?.trim() || null,
         client_key_pem_path: settings.client_key_pem_path?.trim() || null,
+        insecure_skip_verify: Boolean(settings.insecure_skip_verify),
       });
       setSettings({
         enable_cookies: res.settings.enable_cookies,
@@ -120,10 +125,12 @@ export function NetworkSettingsModal({
         ca_pem_path: res.settings.ca_pem_path ?? '',
         client_cert_pem_path: res.settings.client_cert_pem_path ?? '',
         client_key_pem_path: res.settings.client_key_pem_path ?? '',
+        insecure_skip_verify: Boolean(res.settings.insecure_skip_verify),
       });
       setNoProxyText((res.settings.proxy.no_proxy ?? []).join(', '));
       setMtlsConfigured(res.mtls_configured);
       setCustomCaConfigured(res.custom_ca_configured);
+      setInsecureTlsEnabled(Boolean(res.insecure_tls_enabled));
       onUpdated?.(res);
       setNotice('Network settings saved and hot-reloaded.');
     } catch (e) {
@@ -448,6 +455,46 @@ export function NetworkSettingsModal({
                   <span>mTLS Client Identity Active</span>
                 </span>
               )}
+              {insecureTlsEnabled && (
+                <span
+                  className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
+                  style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  <span>TLS Verify Disabled</span>
+                </span>
+              )}
+            </div>
+
+            <div
+              className="rounded border p-2.5 space-y-1.5"
+              style={{
+                borderColor: settings.insecure_skip_verify
+                  ? 'rgba(242,184,75,0.45)'
+                  : 'var(--border-subtle)',
+                background: settings.insecure_skip_verify
+                  ? 'var(--warning-soft)'
+                  : 'var(--bg-surface)',
+              }}
+            >
+              <label className="flex items-start gap-2 cursor-pointer text-[11.5px]">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.insecure_skip_verify)}
+                  onChange={(e) =>
+                    setSettings((p) => ({ ...p, insecure_skip_verify: e.target.checked }))
+                  }
+                  className="mt-0.5"
+                />
+                <span className="space-y-0.5">
+                  <span className="block font-medium" style={{ color: 'var(--text-primary)' }}>
+                    Allow insecure / self-signed TLS certificates (local dev only)
+                  </span>
+                  <span className="block text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                    Bypasses X.509 certificate trust verification for throwaway <code>https://localhost</code> servers. Prefer setting a Custom Root CA PEM (e.g. <code>mkcert</code>) below whenever possible.
+                  </span>
+                </span>
+              </label>
             </div>
 
             <label className="block space-y-1">

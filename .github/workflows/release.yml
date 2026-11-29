@@ -8,7 +8,7 @@ on:
       tag:
         description: Optional tag name for dry-run packaging
         required: false
-        default: v0.3.0
+        default: v0.3.1
 
 permissions:
   contents: write
@@ -35,10 +35,6 @@ jobs:
             target: x86_64-apple-darwin
             ext: ""
             archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: ".exe"
-            archive: zip
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -72,7 +68,6 @@ jobs:
         run: cargo build --release --bin recon --target ${{ matrix.target }}
 
       - name: Package CLI archive (Unix)
-        if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           TAG="${{ github.ref_name }}"
@@ -81,16 +76,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/recon" staging/recon
           cp README.md LICENSE-MIT LICENSE-APACHE staging/
           tar -C staging -czf "dist-artifacts/recon-${TAG}-${{ matrix.target }}.tar.gz" .
-
-      - name: Package CLI archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
-          New-Item -ItemType Directory -Force -Path dist-artifacts, staging | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/recon.exe" staging/recon.exe
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE staging/
-          Compress-Archive -Path staging/* -DestinationPath "dist-artifacts/recon-$tag-${{ matrix.target }}.zip"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -107,8 +92,6 @@ jobs:
             label: linux-x86_64
           - os: macos-15
             label: macos-aarch64
-          - os: windows-latest
-            label: windows-x86_64
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -161,7 +144,7 @@ jobs:
         run: |
           mkdir -p dist-artifacts
           find apps/desktop/src-tauri/target/release/bundle -type f \
-            \( -name '*.dmg' -o -name 'Recon*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' \) \
+            \( -name '*.dmg' -o -name 'Recon*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) \
             -exec cp -v {} dist-artifacts/ \;
 
       - uses: actions/upload-artifact@v7

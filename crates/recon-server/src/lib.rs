@@ -52,6 +52,8 @@ pub struct UiAssets;
 pub struct WorkspaceContext {
     /// Absolute workspace root.
     pub workspace_root: PathBuf,
+    /// Human-readable workspace name from `.recon.toml` or folder name.
+    pub workspace_name: String,
     /// Shared Flight Recorder DB handle.
     pub flight: FlightStore,
     /// `maskkeel`-compatible masking engine.
@@ -111,6 +113,16 @@ impl ServerState {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .workspace_root
+            .clone()
+    }
+
+    /// Current workspace display name.
+    #[must_use]
+    pub fn workspace_name(&self) -> String {
+        self.ctx
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workspace_name
             .clone()
     }
 
@@ -288,6 +300,7 @@ fn open_workspace_runtime(
     });
     let ctx = WorkspaceContext {
         workspace_root: workspace_root.to_path_buf(),
+        workspace_name: ws.config.name.clone(),
         flight,
         mask_engine,
         mask_config,

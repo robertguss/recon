@@ -125,6 +125,10 @@ struct TransportFlags {
     /// Ignore workspace `.recon/network.json` transport defaults.
     #[arg(long, global = true)]
     no_network_config: bool,
+
+    /// Allow insecure / self-signed TLS certificates (local development only).
+    #[arg(short = 'k', long, global = true)]
+    insecure: bool,
 }
 
 struct CliWire {
@@ -165,6 +169,7 @@ fn build_cli_wire(root: &Path, flags: &TransportFlags) -> Result<CliWire> {
             ca_pem_path: None,
             client_cert_pem_path: None,
             client_key_pem_path: None,
+            insecure_skip_verify: false,
         }
     };
 
@@ -198,6 +203,9 @@ fn build_cli_wire(root: &Path, flags: &TransportFlags) -> Result<CliWire> {
     }
     if flags.cookies || flags.cookie_jar.is_some() {
         settings.enable_cookies = true;
+    }
+    if flags.insecure {
+        settings.insecure_skip_verify = true;
     }
 
     let jar = CookieJar::new();

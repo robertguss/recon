@@ -8,9 +8,9 @@ branding:
 
 inputs:
   version:
-    description: 'Recon release tag to download (e.g. v0.3.0 or latest).'
+    description: 'Recon release tag to download (e.g. v0.3.1 or latest).'
     required: false
-    default: 'v0.3.0'
+    default: 'v0.3.1'
   workspace:
     description: 'Path to the Recon workspace directory containing `.recon.toml`.'
     required: false
@@ -85,7 +85,7 @@ runs:
       run: |
         set -euo pipefail
 
-        TAG="${INPUT_VERSION:-v0.3.0}"
+        TAG="${INPUT_VERSION:-v0.3.1}"
         if [ "${TAG}" = "latest" ]; then
           AUTH_HEADER=()
           if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -114,11 +114,6 @@ runs:
             TARGET="x86_64-apple-darwin"
             ARCHIVE_EXT="tar.gz"
             BIN_NAME="recon"
-            ;;
-          Windows:X64)
-            TARGET="x86_64-pc-windows-msvc"
-            ARCHIVE_EXT="zip"
-            BIN_NAME="recon.exe"
             ;;
           *)
             echo "::error::Unsupported runner platform ${RUNNER_OS}/${RUNNER_ARCH}."
@@ -154,11 +149,7 @@ runs:
 
         BIN_DIR="${RUNNER_TEMP}/recon-bin"
         mkdir -p "${BIN_DIR}"
-        if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
-          tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ASSET}"
-        else
-          unzip -q "${TMP_DIR}/${ASSET}" -d "${TMP_DIR}"
-        fi
+        tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ASSET}"
 
         cp "${TMP_DIR}/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"
         chmod +x "${BIN_DIR}/${BIN_NAME}" || true

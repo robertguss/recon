@@ -4,6 +4,17 @@ All notable changes to **Recon** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-29
+
+### Fixed
+- **Native Desktop Daily-Driver Launch & Menus (`recon-desktop`):** Fixed Finder / app-launcher startup when `cwd` is `/` or non-writable (prefers explicit CLI arg, `cwd` containing `.recon.toml`, latest writable recent workspace, or `~/.config/recon/default-workspace`), added native startup error dialogs, added full `App` / `File` / `Edit` / `Window` menus so macOS `Cmd+C`/`Cmd+V`/`Cmd+X`/`Cmd+A`/`Cmd+Z` work in inputs/editors, live-synced window titles and `Recent Workspaces` menu across switches, and routed external links & OAuth/editor URIs out of the webview to the OS handler.
+
+### Added
+- **Insecure / Self-Signed Local Dev TLS (`-k` / `--insecure`):** Added `insecure_skip_verify` across `recon-wire`, `recon-server` (`.recon/network.json` + `/api/v1/network/settings`), `recon-cli` (`-k` / `--insecure`), and the UI Network Settings **mTLS & CA** modal (`Allow insecure / self-signed TLS certificates`) with a clear warning indicator when active.
+
+### Changed
+- Streamlined release bundles and CI Action targets to **macOS (Apple Silicon & Intel) and Linux (x86_64)** (removed Windows build/packaging matrix targets).
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

@@ -909,6 +909,7 @@ export interface NetworkSettings {
   ca_pem_path?: string | null;
   client_cert_pem_path?: string | null;
   client_key_pem_path?: string | null;
+  insecure_skip_verify?: boolean;
 }
 
 export interface NetworkSettingsResponse {
@@ -916,6 +917,7 @@ export interface NetworkSettingsResponse {
   cookies_count: number;
   mtls_configured: boolean;
   custom_ca_configured: boolean;
+  insecure_tls_enabled?: boolean;
 }
 
 export interface RecentWorkspace {

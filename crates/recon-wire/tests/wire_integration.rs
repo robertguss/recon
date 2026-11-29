@@ -538,3 +538,74 @@ async fn proxy_routes_http_and_connect_tunnels_https() {
     proxy_task.abort();
     tls_srv_task.abort();
 }
+
+#[tokio::test]
+async fn insecure_skip_verify_allows_self_signed_dev_server() {
+    recon_wire::tls::ensure_crypto_provider();
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls_pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let mut srv_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(srv_cfg));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    let svc = hyper::service::service_fn(
+                        |_req: hyper::Request<hyper::body::Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(bytes::Bytes::from_static(
+                                    br#"{"self_signed":true}"#,
+                                )),
+                            ))
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    let req = RequestSpec {
+        id: "self-signed".to_string(),
+        name: "Self Signed Dev Server".to_string(),
+        method: HttpMethod::Get,
+        url: format!("https://localhost:{port}/dev"),
+        ..RequestSpec::default()
+    };
+
+    let (r1, t1) = template::resolve_request(&req, None, None).unwrap();
+    let strict_client = WireClient::new(WireClientConfig::default());
+    assert!(
+        strict_client
+            .send(inspect_outbound(r1, t1).unwrap(), &[])
+            .await
+            .is_err()
+    );
+
+    let (r2, t2) = template::resolve_request(&req, None, None).unwrap();
+    let insecure_client = WireClient::try_new(WireClientConfig {
+        insecure_skip_verify: true,
+        ..WireClientConfig::default()
+    })
+    .unwrap();
+    let resp = insecure_client
+        .send(inspect_outbound(r2, t2).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(resp.body_text.contains("\"self_signed\":true"));
+    assert!(resp.tls.is_some());
+
+    srv_task.abort();
+}

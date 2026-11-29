@@ -5,7 +5,7 @@
 
 **Local-first, Git-native, code-aware & agent-safe API engineering studio — built in Rust.**
 
-> **Install / Download:** Install from source with `cargo install --path crates/recon-cli`, or grab prebuilt CLI & Tauri v2 desktop binaries (Linux, macOS, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/robertguss/recon/releases).
+> **Install / Download:** Install from source with `cargo install --path crates/recon-cli`, or grab prebuilt CLI & Tauri v2 desktop binaries (macOS & Linux + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/robertguss/recon/releases).
 
 Recon combines an embedded Linear-grade multi-tab web & Tauri v2 desktop client (with Cookie Jar, mTLS, HTTP/CONNECT proxy, resizable split panes & native workspace switcher), Git-friendly `.http` collections (`# @auth`, `# @pre-script`, `# @post-script`), an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, a Zero-Plaintext Age crypto vault (`age://` + `env://` + `op://` + `keychain://`), OAuth 2.0/PKCE/AWS SigV4/HMAC signers unified across HTTP/SSE/WS/GraphQL/gRPC, a sandboxed Rhai scripting engine (`recon-script`), SARIF 2.1.0 & OpenAPI 3.1 CI tooling, and a 23-tool Model Context Protocol (MCP) server for AI coding agents.
 
@@ -61,14 +61,18 @@ cargo install --path crates/recon-cli
 brew install https://github.com/robertguss/recon/releases/latest/download/recon.rb
 ```
 
-Native Tauri v2 Desktop installers (`.dmg`, `.AppImage`, `.deb`, `.rpm`, `.msi`, `.exe`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/robertguss/recon/releases).
+Native Tauri v2 Desktop installers for **macOS & Linux** (`.dmg`, `.AppImage`, `.deb`, `.rpm`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/robertguss/recon/releases). Since macOS `.dmg` builds are not notarized yet, clear the quarantine attribute once after dragging into `/Applications`:
+
+```bash
+xattr -cr /Applications/Recon.app
+```
 
 ---
 
 ## GitHub Actions CI Drop-In
 
 ```yaml
-- uses: robertguss/recon@v0.3.0
+- uses: robertguss/recon@v0.3.1
   with:
     env: staging
     mode: both
@@ -152,6 +156,7 @@ recon auth sign-preview --scheme aws_sigv4 --url https://iam.amazonaws.com/?Acti
 # Transport overrides & persistent CLI cookie jar (auto-inherits `.recon/network.json` when present)
 recon --cookie-jar .recon/cookies.json --proxy http://127.0.0.1:8888 --no-proxy localhost,.internal send "List Students"
 recon --ca-cert ./ca.pem --client-cert ./client.pem --client-key ./client.key test --env staging
+recon --insecure send "https://localhost:8443/health"
 recon --no-network-config send "List Students"
 ```
 

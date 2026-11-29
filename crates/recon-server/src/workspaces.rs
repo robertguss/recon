@@ -35,6 +35,9 @@ pub struct NetworkSettings {
     /// Optional client private key PEM path for mTLS.
     #[serde(default)]
     pub client_key_pem_path: Option<String>,
+    /// Allow invalid/self-signed TLS certificates (local development only).
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
 }
 
 fn default_true() -> bool {
@@ -49,6 +52,7 @@ impl Default for NetworkSettings {
             ca_pem_path: None,
             client_cert_pem_path: None,
             client_key_pem_path: None,
+            insecure_skip_verify: false,
         }
     }
 }
@@ -183,6 +187,7 @@ pub fn build_wire_client(
         extra_root_cas: Vec::new(),
         ca_pem_path,
         client_identity,
+        insecure_skip_verify: settings.insecure_skip_verify,
         proxy: has_proxy.then(|| settings.proxy.clone()),
         enable_cookies: settings.enable_cookies,
         cookie_jar: Some(jar.clone()),

@@ -12,10 +12,6 @@ pkg-url = "{ repo }/releases/download/v{ version }/recon-v{ version }-{ target }
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-url = "{ repo }/releases/download/v{ version }/recon-v{ version }-{ target }.zip"
-pkg-fmt = "zip"
-
 [[bin]]
 name = "recon"
 path = "src/main.rs"

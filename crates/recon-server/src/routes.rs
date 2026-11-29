@@ -3595,6 +3595,7 @@ pub async fn get_network_settings_handler(State(state): State<ServerState>) -> A
         "cookies_count": cookies_count,
         "mtls_configured": mtls_configured,
         "custom_ca_configured": custom_ca_configured,
+        "insecure_tls_enabled": settings.insecure_skip_verify,
     })))
 }
 
@@ -3610,6 +3611,8 @@ pub struct SaveNetworkSettingsBody {
     pub client_cert_pem_path: Option<String>,
     #[serde(default)]
     pub client_key_pem_path: Option<String>,
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
 }
 
 pub async fn save_network_settings_handler(
@@ -3654,6 +3657,7 @@ pub async fn save_network_settings_handler(
             .client_key_pem_path
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        insecure_skip_verify: payload.insecure_skip_verify,
     };
 
     let next_wire =
@@ -3672,6 +3676,7 @@ pub async fn save_network_settings_handler(
         "cookies_count": state.cookie_jar().list().len(),
         "mtls_configured": mtls_configured,
         "custom_ca_configured": custom_ca_configured,
+        "insecure_tls_enabled": next_settings.insecure_skip_verify,
     })))
 }
 

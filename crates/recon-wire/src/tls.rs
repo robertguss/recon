@@ -30,7 +30,7 @@ pub fn ensure_crypto_provider() {
 /// Builds a `rustls::ClientConfig` trusting Mozilla's `webpki-roots` plus any extra custom DER CAs.
 #[must_use]
 pub fn build_tls_config(extra_roots: &[CertificateDer<'static>]) -> Arc<ClientConfig> {
-    build_tls_config_with_options(extra_roots, None, None).unwrap_or_else(|_| {
+    build_tls_config_with_options(extra_roots, None, None, false).unwrap_or_else(|_| {
         ensure_crypto_provider();
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -43,39 +43,107 @@ pub fn build_tls_config(extra_roots: &[CertificateDer<'static>]) -> Arc<ClientCo
     })
 }
 
-/// Builds a `rustls::ClientConfig` supporting an optional custom CA PEM bundle and client mTLS identity.
+#[derive(Debug)]
+struct NoCertificateVerification {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl NoCertificateVerification {
+    fn new() -> Self {
+        Self {
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Builds a `rustls::ClientConfig` supporting an optional custom CA PEM bundle, mTLS identity,
+/// and optional self-signed/insecure TLS bypass for local development.
 pub fn build_tls_config_with_options(
     extra_roots: &[CertificateDer<'static>],
     ca_pem_path: Option<&Path>,
     client_identity: Option<&TlsClientIdentity>,
+    insecure_skip_verify: bool,
 ) -> std::result::Result<Arc<ClientConfig>, String> {
     ensure_crypto_provider();
-    let mut roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    for cert in extra_roots {
-        let _ = roots.add(cert.clone());
-    }
-    if let Some(ca_path) = ca_pem_path {
-        let iter = CertificateDer::pem_file_iter(ca_path)
-            .map_err(|e| format!("failed reading custom CA PEM `{}`: {e}", ca_path.display()))?;
-        let mut loaded = 0usize;
-        for item in iter {
-            let cert = item.map_err(|e| {
-                format!("invalid certificate in CA PEM `{}`: {e}", ca_path.display())
+    let builder = if insecure_skip_verify {
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new()))
+    } else {
+        let mut roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        for cert in extra_roots {
+            let _ = roots.add(cert.clone());
+        }
+        if let Some(ca_path) = ca_pem_path {
+            let iter = CertificateDer::pem_file_iter(ca_path).map_err(|e| {
+                format!("failed reading custom CA PEM `{}`: {e}", ca_path.display())
             })?;
-            let _ = roots.add(cert);
-            loaded += 1;
+            let mut loaded = 0usize;
+            for item in iter {
+                let cert = item.map_err(|e| {
+                    format!("invalid certificate in CA PEM `{}`: {e}", ca_path.display())
+                })?;
+                let _ = roots.add(cert);
+                loaded += 1;
+            }
+            if loaded == 0 {
+                return Err(format!(
+                    "custom CA PEM `{}` contained zero certificates",
+                    ca_path.display()
+                ));
+            }
         }
-        if loaded == 0 {
-            return Err(format!(
-                "custom CA PEM `{}` contained zero certificates",
-                ca_path.display()
-            ));
-        }
-    }
-
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+        ClientConfig::builder().with_root_certificates(roots)
+    };
     let mut cfg = if let Some(id) = client_identity {
         let cert_iter = CertificateDer::pem_file_iter(&id.cert_pem_path).map_err(|e| {
             format!(

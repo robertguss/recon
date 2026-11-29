@@ -55,6 +55,8 @@ pub struct WireClientConfig {
     pub ca_pem_path: Option<PathBuf>,
     /// Optional mutual TLS client certificate + key identity.
     pub client_identity: Option<TlsClientIdentity>,
+    /// Allow invalid/self-signed TLS certificates (local development only).
+    pub insecure_skip_verify: bool,
     /// Optional outbound HTTP / CONNECT proxy configuration.
     pub proxy: Option<ProxySettings>,
     /// Enable automatic RFC 6265 `Cookie` injection & `Set-Cookie` capture.
@@ -103,6 +105,7 @@ impl WireClient {
             &config.extra_root_cas,
             config.ca_pem_path.as_deref(),
             config.client_identity.as_ref(),
+            config.insecure_skip_verify,
         )
         .map_err(|message| WireError::Tls {
             host: "<tls-config>".to_string(),
@@ -127,6 +130,7 @@ impl WireClient {
             &config.extra_root_cas,
             config.ca_pem_path.as_deref(),
             config.client_identity.as_ref(),
+            config.insecure_skip_verify,
         )
         .unwrap_or_else(|_| build_tls_config(&config.extra_root_cas));
         Self {

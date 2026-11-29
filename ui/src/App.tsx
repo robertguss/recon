@@ -933,7 +933,8 @@ export function App() {
         cookiesCount={networkStatus?.cookies_count ?? 0}
         proxyActive={Boolean(
           networkStatus?.settings.proxy.http_proxy ||
-            networkStatus?.settings.proxy.https_proxy
+            networkStatus?.settings.proxy.https_proxy ||
+            networkStatus?.insecure_tls_enabled
         )}
         onOpenNetwork={() => {
           setNetworkTab('cookies');
