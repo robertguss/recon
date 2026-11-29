@@ -76,6 +76,43 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             content_type TEXT,
             data BLOB NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS agent_activity (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            ts_utc TEXT NOT NULL,
+            actor_label TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            request_name TEXT NOT NULL,
+            method TEXT NOT NULL,
+            env_name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            reason TEXT,
+            run_id TEXT,
+            approval_id TEXT,
+            airlock_redactions INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_activity_seq ON agent_activity(seq DESC);
+
+        CREATE TABLE IF NOT EXISTS agent_approvals (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            ts_utc TEXT NOT NULL,
+            expires_at_utc TEXT NOT NULL,
+            actor_label TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            request_name TEXT NOT NULL,
+            method TEXT NOT NULL,
+            env_name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL,
+            decided_by TEXT,
+            decided_at_utc TEXT,
+            decision_note TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_approvals_status ON agent_approvals(status, seq DESC);
         "#,
     )?;
     Ok(())

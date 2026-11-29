@@ -747,3 +747,283 @@ message HelloRes { string greeting = 1; }
     let _ = server_task.await.unwrap();
     ctx.flight.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn mcp_phase11_resources_prompts_and_live_approval() {
+    use recon_core::AgentPolicy;
+
+    let dir = tempdir().unwrap();
+    let mut cfg = WorkspaceConfig {
+        name: "MCP Governance Test".to_string(),
+        ..WorkspaceConfig::default()
+    };
+    cfg.agent_policy = AgentPolicy {
+        require_approval_for_mutations: true,
+        approval_timeout_secs: 5,
+        ..AgentPolicy::default()
+    };
+    std::fs::write(
+        dir.path().join(".recon.toml"),
+        toml::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("environments")).unwrap();
+    std::fs::create_dir_all(dir.path().join("collections")).unwrap();
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/enrollments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "enr_approved_01",
+            "status": "created"
+        })))
+        .mount(&mock)
+        .await;
+
+    let mut env_vars = indexmap::IndexMap::new();
+    env_vars.insert("base_url".to_string(), EnvValue::Plain(mock.uri()));
+    std::fs::write(
+        dir.path().join("environments/local.toml"),
+        toml::to_string_pretty(&env_vars).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("collections/api.http"),
+        "### Enroll Student\n# @name Enroll Student\nPOST {{base_url}}/v1/enrollments\nContent-Type: application/json\n\n{\"course\":\"CS-401\"}\n",
+    )
+    .unwrap();
+
+    let ctx = McpContext::open(dir.path().to_path_buf(), "gov-salt").unwrap();
+    let approver_flight = ctx.flight.clone();
+    let (srv_r, mut cli_w) = tokio::io::duplex(32768);
+    let (cli_r, srv_w) = tokio::io::duplex(32768);
+    let server_ctx = ctx.clone();
+    let server_task = tokio::spawn(async move { serve_streams(server_ctx, srv_r, srv_w).await });
+    let mut lines = BufReader::new(cli_r).lines();
+
+    // 1. Initialize & verify prompts capability.
+    let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    cli_w
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let init_line = lines.next_line().await.unwrap().unwrap();
+    let init_val: Value = serde_json::from_str(&init_line).unwrap();
+    assert!(init_val["result"]["capabilities"]["prompts"].is_object());
+
+    // 2. Resources & Prompts list/read/get.
+    let r_list = json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {} });
+    cli_w
+        .write_all(format!("{r_list}\n").as_bytes())
+        .await
+        .unwrap();
+    let r_list_val: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let uris: Vec<&str> = r_list_val["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    for expected in [
+        "recon://routes",
+        "recon://drift/latest",
+        "recon://activity/recent",
+        "recon://airlock/config",
+    ] {
+        assert!(uris.contains(&expected), "missing resource {expected}");
+    }
+
+    for (idx, uri) in [
+        "recon://routes",
+        "recon://drift/latest",
+        "recon://airlock/config",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 10 + idx,
+            "method": "resources/read",
+            "params": { "uri": uri }
+        });
+        cli_w
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(resp["result"]["contents"][0]["text"].is_string(), "{resp}");
+    }
+
+    let p_list = json!({ "jsonrpc": "2.0", "id": 20, "method": "prompts/list", "params": {} });
+    cli_w
+        .write_all(format!("{p_list}\n").as_bytes())
+        .await
+        .unwrap();
+    let p_list_val: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(p_list_val["result"]["prompts"].as_array().unwrap().len(), 3);
+
+    let p_get = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "prompts/get",
+        "params": { "name": "review-api-drift", "arguments": { "env": "local" } }
+    });
+    cli_w
+        .write_all(format!("{p_get}\n").as_bytes())
+        .await
+        .unwrap();
+    let p_get_val: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(
+        p_get_val["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Three-Way API Drift")
+    );
+
+    // 3. Human-in-the-Loop Approval Gate: Approve -> Succeeds.
+    let mut approve_handle = {
+        let flight = approver_flight.clone();
+        tokio::spawn(async move {
+            loop {
+                let pending = flight
+                    .list_agent_approvals(Some("pending"), 10)
+                    .await
+                    .unwrap();
+                if let Some(item) = pending.first() {
+                    flight
+                        .decide_agent_approval(&item.id, true, "reviewer", Some("ok".into()))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let send_post = json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_send_request",
+            "arguments": { "request": "Enroll Student", "env": "local" }
+        }
+    });
+    cli_w
+        .write_all(format!("{send_post}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let approved_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    approve_handle.await.unwrap();
+    assert_eq!(approved_resp["result"]["isError"], false, "{approved_resp}");
+    assert!(
+        approved_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("enr_approved_01")
+    );
+
+    // 4. Human-in-the-Loop Approval Gate: Deny -> Error.
+    approve_handle = {
+        let flight = approver_flight.clone();
+        tokio::spawn(async move {
+            loop {
+                let pending = flight
+                    .list_agent_approvals(Some("pending"), 10)
+                    .await
+                    .unwrap();
+                if let Some(item) = pending.first() {
+                    flight
+                        .decide_agent_approval(&item.id, false, "reviewer", Some("nope".into()))
+                        .await
+                        .unwrap();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let send_deny = json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_send_request",
+            "arguments": { "request": "Enroll Student", "env": "local" }
+        }
+    });
+    cli_w
+        .write_all(format!("{send_deny}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let denied_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    approve_handle.await.unwrap();
+    assert_eq!(denied_resp["result"]["isError"], true);
+    assert!(
+        denied_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("E_AGENT_APPROVAL_DENIED")
+    );
+
+    // 5. Human-in-the-Loop Approval Gate: Timeout -> Expires cleanly.
+    cfg.agent_policy.approval_timeout_secs = 1;
+    std::fs::write(
+        dir.path().join(".recon.toml"),
+        toml::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let send_timeout = json!({
+        "jsonrpc": "2.0",
+        "id": 32,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_send_request",
+            "arguments": { "request": "Enroll Student", "env": "local" }
+        }
+    });
+    cli_w
+        .write_all(format!("{send_timeout}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let timeout_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(timeout_resp["result"]["isError"], true);
+    assert!(
+        timeout_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("E_AGENT_APPROVAL_TIMEOUT")
+    );
+
+    // Verify recent activity resource contains recorded entries.
+    let act_req = json!({
+        "jsonrpc": "2.0",
+        "id": 33,
+        "method": "resources/read",
+        "params": { "uri": "recon://activity/recent" }
+    });
+    cli_w
+        .write_all(format!("{act_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let act_val: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let act_text = act_val["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(act_text.contains("pending_approval"));
+    assert!(act_text.contains("approved"));
+    assert!(act_text.contains("expired"));
+
+    cli_w.shutdown().await.unwrap();
+    drop(lines);
+    let _ = server_task.await.unwrap();
+    ctx.flight.close().await.unwrap();
+}

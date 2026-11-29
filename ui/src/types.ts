@@ -936,3 +936,40 @@ export interface WorkbenchTab {
   request: RequestSpec;
   dirty: boolean;
 }
+
+export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
+
+export interface AgentActivityRecord {
+  seq: number;
+  id: string;
+  ts_utc: string;
+  actor_label: string;
+  tool_name: string;
+  request_name: string;
+  method: string;
+  env_name: string;
+  url: string;
+  decision: string;
+  reason?: string | null;
+  run_id?: string | null;
+  approval_id?: string | null;
+  airlock_redactions: number;
+}
+
+export interface AgentApprovalRecord {
+  seq: number;
+  id: string;
+  ts_utc: string;
+  expires_at_utc: string;
+  actor_label: string;
+  tool_name: string;
+  request_name: string;
+  method: string;
+  env_name: string;
+  url: string;
+  reason: string;
+  status: ApprovalStatus;
+  decided_by?: string | null;
+  decided_at_utc?: string | null;
+  decision_note?: string | null;
+}

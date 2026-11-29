@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Bot,
   ChevronDown,
   Eye,
   EyeOff,
@@ -29,6 +30,8 @@ interface TopBarProps {
   proxyActive: boolean;
   onOpenNetwork: () => void;
   onOpenSettings?: () => void;
+  pendingApprovalsCount?: number;
+  onOpenAgentDrawer?: () => void;
   environments: string[];
   activeEnv: string;
   onSelectEnv: (env: string) => void;
@@ -57,6 +60,8 @@ export function TopBar({
   proxyActive,
   onOpenNetwork,
   onOpenSettings,
+  pendingApprovalsCount = 0,
+  onOpenAgentDrawer,
   environments,
   activeEnv,
   onSelectEnv,
@@ -393,6 +398,32 @@ export function TopBar({
           <KeyRound className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">Vault</span>
         </button>
+
+        {onOpenAgentDrawer && (
+          <button
+            type="button"
+            aria-label="Agent Activity & Approvals"
+            onClick={onOpenAgentDrawer}
+            className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+            style={{
+              background: pendingApprovalsCount > 0 ? 'var(--warning-soft)' : 'var(--bg-surface)',
+              borderColor: pendingApprovalsCount > 0 ? 'var(--warning)' : 'var(--border-subtle)',
+              color: pendingApprovalsCount > 0 ? 'var(--warning)' : 'var(--text-secondary)',
+            }}
+            title="Live MCP Agent Governance Timeline & Approval Gate"
+          >
+            <Bot className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Agent</span>
+            {pendingApprovalsCount > 0 && (
+              <span
+                className="rounded-full px-1.5 py-0 text-[10px] font-mono font-semibold"
+                style={{ background: 'var(--warning)', color: '#000' }}
+              >
+                {pendingApprovalsCount}
+              </span>
+            )}
+          </button>
+        )}
 
         {onOpenSettings && (
           <button

@@ -603,6 +603,66 @@ pub async fn save_environment(
     Ok(Json(json!({ "saved": true, "name": safe_name })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct AgentListQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+pub async fn list_agent_activity_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<AgentListQuery>,
+) -> ApiResult<Value> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let activity = state
+        .flight()
+        .list_agent_activity(limit, None)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "activity": activity })))
+}
+
+pub async fn list_agent_approvals_handler(
+    State(state): State<ServerState>,
+    Query(query): Query<AgentListQuery>,
+) -> ApiResult<Value> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let approvals = state
+        .flight()
+        .list_agent_approvals(query.status.as_deref(), limit)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "approvals": approvals })))
+}
+
+#[derive(Deserialize)]
+pub struct DecideAgentApprovalBody {
+    pub approved: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+pub async fn decide_agent_approval_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<DecideAgentApprovalBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let approval = state
+        .flight()
+        .decide_agent_approval(&id, payload.approved, "human", payload.note)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("approval `{id}` not found")))?;
+    let _ = state.events_tx.send(LiveEvent::AgentApprovalResolved {
+        approval: Box::new(approval.clone()),
+    });
+    Ok(Json(json!({ "approval": approval })))
+}
+
 pub async fn delete_environment(
     State(state): State<ServerState>,
     headers: HeaderMap,

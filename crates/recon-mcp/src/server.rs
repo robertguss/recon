@@ -12,7 +12,10 @@ use recon_contracts::{
 };
 use recon_core::diff::compute_semantic_diff;
 use recon_core::{HeaderEntry, HttpMethod, RequestSpec, ResponseSnapshot, Workspace, template};
-use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
+use recon_flight::{
+    ActorKind, ApprovalStatus, FlightQuery, FlightStore, NewAgentActivity, NewAgentApproval,
+    NewRunRecord, RunRecord,
+};
 use recon_lab::{
     LoadConfig, PaginationConfig, PaginationStrategy, StepPolicyHook, discover_flows, execute_flow,
     execute_paginated, load_flow, run_load_test,
@@ -141,7 +144,8 @@ async fn dispatch_request(ctx: &McpContext, id: Value, method: &str, params: Val
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
+                    "resources": { "subscribe": false, "listChanged": false },
+                    "prompts": { "listChanged": false }
                 },
                 "serverInfo": {
                     "name": "recon",
@@ -156,6 +160,26 @@ async fn dispatch_request(ctx: &McpContext, id: Value, method: &str, params: Val
             "id": id,
             "result": { "tools": tool_definitions() }
         }),
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "prompts": prompt_definitions() }
+        }),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match build_prompt_response(ctx, name, &args).await {
+                Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                Err(msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": msg }
+                }),
+            }
+        }
         "resources/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -169,6 +193,26 @@ async fn dispatch_request(ctx: &McpContext, id: Value, method: &str, params: Val
                     {
                         "uri": "recon://runs/latest",
                         "name": "Latest Airlocked Flight Runs",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "recon://routes",
+                        "name": "Collection Requests and Scanned Code Routes",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "recon://drift/latest",
+                        "name": "Three-Way API Drift Radar Report",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "recon://activity/recent",
+                        "name": "Live Agent Governance Activity and Approvals",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "recon://airlock/config",
+                        "name": "Zero-PII Airlock Rules and Salt Fingerprint",
                         "mimeType": "application/json"
                     }
                 ]
@@ -250,7 +294,351 @@ async fn read_resource(ctx: &McpContext, uri: &str) -> std::result::Result<Strin
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_string_pretty(&runs).unwrap_or_default())
         }
+        "recon://routes" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let scan = scan_repository(&ctx.workspace_root).ok();
+            let val = json!({
+                "collection_requests": ws.requests.iter().map(|r| json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "method": r.method.as_str(),
+                    "url": r.url,
+                    "handler_location": r.handler_location
+                })).collect::<Vec<_>>(),
+                "code_routes": scan.as_ref().map(|s| &s.routes),
+                "dtos": scan.as_ref().map(|s| &s.dtos)
+            });
+            Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+        }
+        "recon://drift/latest" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let scan = scan_repository(&ctx.workspace_root).ok();
+            let summaries = ctx
+                .flight
+                .list_runs(FlightQuery {
+                    limit: 12,
+                    ..FlightQuery::default()
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut scrubbed_runs = Vec::new();
+            for s in summaries {
+                if let Ok(Some(mut rec)) = ctx.flight.get_run(&s.id).await {
+                    let airlocked = scrub_response_for_ai(
+                        &rec.res_headers,
+                        &rec.res_body,
+                        &ctx.mask_engine,
+                        &ctx.mask_config,
+                        &[],
+                        &rec.request_name,
+                        None,
+                    );
+                    rec.res_headers = airlocked.headers;
+                    rec.res_body = airlocked.body;
+                    scrubbed_runs.push(rec);
+                }
+            }
+            let report = compute_three_way_drift(scan.as_ref(), &ws, &scrubbed_runs);
+            Ok(serde_json::to_string_pretty(&report).unwrap_or_default())
+        }
+        "recon://activity/recent" => {
+            let activity = ctx
+                .flight
+                .list_agent_activity(40, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let approvals = ctx
+                .flight
+                .list_agent_approvals(None, 20)
+                .await
+                .map_err(|e| e.to_string())?;
+            let val = json!({
+                "activity": activity,
+                "approvals": approvals
+            });
+            Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+        }
+        "recon://airlock/config" => {
+            let val = json!({
+                "salt_fingerprint": ctx.mask_engine.salt_fingerprint(),
+                "config": ctx.mask_config
+            });
+            Ok(serde_json::to_string_pretty(&val).unwrap_or_default())
+        }
         _ => Err(format!("Unknown resource URI `{uri}`")),
+    }
+}
+
+fn prompt_definitions() -> Value {
+    json!([
+        {
+            "name": "debug-failing-endpoint",
+            "description": "Diagnose a failing API endpoint using Airlock-scrubbed Flight Recorder runs and semantic diffs.",
+            "arguments": [
+                {
+                    "name": "request",
+                    "description": "Optional request name or ID to focus on",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "review-api-drift",
+            "description": "Inspect Three-Way API Drift (code vs .http collection vs live responses) and propose remediations.",
+            "arguments": [
+                {
+                    "name": "env",
+                    "description": "Optional target environment name",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "generate-contract-tests",
+            "description": "Generate ODCS / OpenAPI / assertion coverage for endpoints in the Recon workspace.",
+            "arguments": [
+                {
+                    "name": "request",
+                    "description": "Optional request name or ID",
+                    "required": false
+                }
+            ]
+        }
+    ])
+}
+
+async fn build_prompt_response(
+    ctx: &McpContext,
+    name: &str,
+    args: &Value,
+) -> std::result::Result<Value, String> {
+    let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+    let recent_runs = ctx
+        .flight
+        .list_runs(FlightQuery {
+            limit: 10,
+            ..FlightQuery::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let req_filter = args
+        .get("request")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let env_filter = args
+        .get("env")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&ws.config.default_env);
+
+    match name {
+        "debug-failing-endpoint" => {
+            let failing: Vec<String> = recent_runs
+                .iter()
+                .filter(|r| {
+                    r.status >= 400
+                        || req_filter
+                            .is_some_and(|f| r.request_name.contains(f) || r.request_id == f)
+                })
+                .take(5)
+                .map(|r| {
+                    format!(
+                        "- {} ({}) -> HTTP {} [{}] id={}",
+                        r.request_name, r.method, r.status, r.env_name, r.id
+                    )
+                })
+                .collect();
+            let text = format!(
+                "Investigate failing API behavior in workspace `{}` (env `{}`).\nRecent matching runs:\n{}\n\nUse `recon_inspect_run`, `recon_semantic_diff`, and `recon_twin_run` (remember all bodies pass through Zero-PII Airlock).",
+                ws.config.name,
+                env_filter,
+                if failing.is_empty() {
+                    "- No failed runs recorded yet; inspect collection endpoints first.".to_string()
+                } else {
+                    failing.join("\n")
+                }
+            );
+            Ok(json!({
+                "description": "Debug failing API endpoint via Recon Flight Recorder",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+            }))
+        }
+        "review-api-drift" => {
+            let text = format!(
+                "Perform a Three-Way API Drift review for workspace `{}` targeting env `{}` ({} collection requests configured).\nRead resource `recon://drift/latest` or invoke `recon_drift_report` + `recon_scan_repo`, then list breaking route removals, undocumented code routes, and schema mismatches.",
+                ws.config.name,
+                env_filter,
+                ws.requests.len()
+            );
+            Ok(json!({
+                "description": "Review Three-Way API Drift",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+            }))
+        }
+        "generate-contract-tests" => {
+            let target_list: Vec<String> = ws
+                .requests
+                .iter()
+                .filter(|r| req_filter.is_none_or(|f| r.name.contains(f) || r.id == f))
+                .take(10)
+                .map(|r| format!("- {} {} ({})", r.method.as_str(), r.name, r.url))
+                .collect();
+            let text = format!(
+                "Generate contract assertions and ODCS/OpenAPI checks for `{}` endpoints:\n{}\n\nUse `recon_infer_odcs` / `recon_export_openapi` after verifying live runs via `recon_send_request`.",
+                ws.config.name,
+                if target_list.is_empty() {
+                    "- (no matching requests)".to_string()
+                } else {
+                    target_list.join("\n")
+                }
+            );
+            Ok(json!({
+                "description": "Generate ODCS/OpenAPI contract test assertions",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+            }))
+        }
+        _ => Err(format!("Unknown prompt `{name}`")),
+    }
+}
+
+struct PolicyCheckInput<'a> {
+    tool_name: &'a str,
+    request_name: &'a str,
+    method: &'a HttpMethod,
+    env_name: &'a str,
+    target_url: &'a str,
+    safe_url: &'a str,
+}
+
+async fn log_agent_activity(
+    ctx: &McpContext,
+    input: &PolicyCheckInput<'_>,
+    decision: &str,
+    reason: Option<String>,
+    approval_id: Option<String>,
+) {
+    let _ = ctx
+        .flight
+        .record_agent_activity(NewAgentActivity {
+            actor_label: "mcp-agent".to_string(),
+            tool_name: input.tool_name.to_string(),
+            request_name: input.request_name.to_string(),
+            method: input.method.as_str().to_string(),
+            env_name: input.env_name.to_string(),
+            url: input.safe_url.to_string(),
+            decision: decision.to_string(),
+            reason,
+            run_id: None,
+            approval_id,
+            airlock_redactions: 0,
+        })
+        .await;
+}
+
+async fn enforce_policy_and_approval(
+    ctx: &McpContext,
+    policy: &recon_core::AgentPolicy,
+    input: PolicyCheckInput<'_>,
+) -> std::result::Result<Option<String>, String> {
+    match AgentPolicyEvaluator::evaluate(policy, input.method, input.env_name, input.target_url) {
+        PolicyDecision::Allow => {
+            log_agent_activity(ctx, &input, "allowed", None, None).await;
+            Ok(None)
+        }
+        PolicyDecision::Deny { reason } => {
+            log_agent_activity(ctx, &input, "denied", Some(reason.clone()), None).await;
+            Err(format!("E_AGENT_POLICY_DENIED: {reason}"))
+        }
+        PolicyDecision::RequireApproval { reason } => {
+            let timeout_secs = policy.approval_timeout_secs.max(1);
+            let approval = ctx
+                .flight
+                .create_agent_approval(NewAgentApproval {
+                    timeout_secs,
+                    actor_label: "mcp-agent".to_string(),
+                    tool_name: input.tool_name.to_string(),
+                    request_name: input.request_name.to_string(),
+                    method: input.method.as_str().to_string(),
+                    env_name: input.env_name.to_string(),
+                    url: input.safe_url.to_string(),
+                    reason: reason.clone(),
+                })
+                .await
+                .map_err(|e| format!("failed creating approval gate: {e}"))?;
+            log_agent_activity(
+                ctx,
+                &input,
+                "pending_approval",
+                Some(reason),
+                Some(approval.id.clone()),
+            )
+            .await;
+
+            let deadline =
+                tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            loop {
+                if let Ok(Some(cur)) = ctx.flight.get_agent_approval(&approval.id).await {
+                    match cur.status {
+                        ApprovalStatus::Approved => {
+                            log_agent_activity(
+                                ctx,
+                                &input,
+                                "approved",
+                                cur.decision_note.clone(),
+                                Some(approval.id.clone()),
+                            )
+                            .await;
+                            return Ok(Some(approval.id));
+                        }
+                        ApprovalStatus::Denied => {
+                            let msg = cur
+                                .decision_note
+                                .unwrap_or_else(|| "Denied by human operator".to_string());
+                            log_agent_activity(
+                                ctx,
+                                &input,
+                                "denied",
+                                Some(msg.clone()),
+                                Some(approval.id.clone()),
+                            )
+                            .await;
+                            return Err(format!("E_AGENT_APPROVAL_DENIED: {msg}"));
+                        }
+                        ApprovalStatus::Expired => {
+                            log_agent_activity(
+                                ctx,
+                                &input,
+                                "expired",
+                                Some("Human approval request timed out".to_string()),
+                                Some(approval.id.clone()),
+                            )
+                            .await;
+                            return Err(format!(
+                                "E_AGENT_APPROVAL_TIMEOUT: approval `{}` timed out after {}s without human decision",
+                                approval.id, timeout_secs
+                            ));
+                        }
+                        ApprovalStatus::Pending => {}
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let _ = ctx.flight.expire_stale_approvals().await;
+                    log_agent_activity(
+                        ctx,
+                        &input,
+                        "expired",
+                        Some("Human approval request timed out".to_string()),
+                        Some(approval.id.clone()),
+                    )
+                    .await;
+                    return Err(format!(
+                        "E_AGENT_APPROVAL_TIMEOUT: approval `{}` timed out after {}s without human decision",
+                        approval.id, timeout_secs
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        }
     }
 }
 
@@ -507,14 +895,20 @@ async fn call_tool(
                 other => other.to_string(),
             })?;
 
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
                 &ws.config.agent_policy,
-                &resolved.method,
-                &env_name,
-                &resolved.url,
-            ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-            }
+                PolicyCheckInput {
+                    tool_name: "recon_send_request",
+                    request_name: &req_spec.name,
+                    method: &resolved.method,
+                    env_name: &env_name,
+                    target_url: &resolved.url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
 
             let cleared = inspect_outbound(resolved.clone(), taints.clone())
                 .map_err(|e| format!("E_FIREWALL_BLOCKED: {e}"))?;
@@ -689,15 +1083,21 @@ async fn call_tool(
             .await
             .map_err(|e| e.to_string())?;
 
-            for (env_label, resolved) in [(env_a, &ra), (env_b, &rb)] {
-                if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            for (env_label, resolved, taints) in [(env_a, &ra, &ta), (env_b, &rb, &tb)] {
+                let safe_url = scrub_text_secrets(&resolved.url, taints).0;
+                enforce_policy_and_approval(
+                    ctx,
                     &ws.config.agent_policy,
-                    &resolved.method,
-                    env_label,
-                    &resolved.url,
-                ) {
-                    return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-                }
+                    PolicyCheckInput {
+                        tool_name: "recon_twin_run",
+                        request_name: &req.name,
+                        method: &resolved.method,
+                        env_name: env_label,
+                        target_url: &resolved.url,
+                        safe_url: &safe_url,
+                    },
+                )
+                .await?;
             }
 
             let ca = inspect_outbound(ra, ta.clone()).map_err(|e| e.to_string())?;
@@ -867,10 +1267,35 @@ async fn call_tool(
                 }
             };
 
+            let env_opt = ws.environment(Some(&env_name));
+            for step in &spec.steps {
+                if let Some(req) = ws
+                    .requests
+                    .iter()
+                    .find(|r| r.name == step.request || r.id == step.request)
+                    && let Ok((resolved, taints)) = template::resolve_request(req, env_opt, None)
+                {
+                    let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+                    enforce_policy_and_approval(
+                        ctx,
+                        &ws.config.agent_policy,
+                        PolicyCheckInput {
+                            tool_name: "recon_run_flow",
+                            request_name: &req.name,
+                            method: &resolved.method,
+                            env_name: &env_name,
+                            target_url: &resolved.url,
+                            safe_url: &safe_url,
+                        },
+                    )
+                    .await?;
+                }
+            }
+
             let policy = ws.config.agent_policy.clone();
             let policy_hook: StepPolicyHook = Arc::new(move |method, env, url| {
                 match AgentPolicyEvaluator::evaluate(&policy, method, env, url) {
-                    PolicyDecision::Allow => Ok(()),
+                    PolicyDecision::Allow | PolicyDecision::RequireApproval { .. } => Ok(()),
                     PolicyDecision::Deny { reason } => Err(reason),
                 }
             });
@@ -924,22 +1349,31 @@ async fn call_tool(
                 ));
             }
 
-            let (resolved, _) =
+            let (resolved, taints) =
                 template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
                 &ws.config.agent_policy,
-                &resolved.method,
+                PolicyCheckInput {
+                    tool_name: "recon_load_test",
+                    request_name: &req_spec.name,
+                    method: &resolved.method,
+                    env_name: &env_name,
+                    target_url: &resolved.url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
+            match AgentPolicyEvaluator::evaluate_load(
+                &ws.config.agent_policy,
                 &env_name,
                 &resolved.url,
             ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-            }
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate_load(
-                &ws.config.agent_policy,
-                &env_name,
-                &resolved.url,
-            ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+                PolicyDecision::Allow | PolicyDecision::RequireApproval { .. } => {}
+                PolicyDecision::Deny { reason } => {
+                    return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+                }
             }
 
             let cfg = LoadConfig {
@@ -979,11 +1413,28 @@ async fn call_tool(
             let per_page = (args.get("per_page").and_then(|v| v.as_u64()).unwrap_or(25) as usize)
                 .clamp(1, 100);
 
+            let (resolved, taints) =
+                template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
+            let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
+                &ws.config.agent_policy,
+                PolicyCheckInput {
+                    tool_name: "recon_paginate",
+                    request_name: &req_spec.name,
+                    method: &resolved.method,
+                    env_name: &env_name,
+                    target_url: &resolved.url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
+
             let policy = ws.config.agent_policy.clone();
             let env_label = env_name.clone();
             let policy_hook: StepPolicyHook = Arc::new(move |method, _env, url| {
                 match AgentPolicyEvaluator::evaluate(&policy, method, &env_label, url) {
-                    PolicyDecision::Allow => Ok(()),
+                    PolicyDecision::Allow | PolicyDecision::RequireApproval { .. } => Ok(()),
                     PolicyDecision::Deny { reason } => Err(reason),
                 }
             });
@@ -1043,16 +1494,22 @@ async fn call_tool(
             let env = ws.environment(Some(&env_name));
 
             let req_spec = resolve_mcp_target_request(&ws, &args)?;
-            let (resolved, _) =
+            let (resolved, taints) =
                 template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
                 &ws.config.agent_policy,
-                &resolved.method,
-                &env_name,
-                &resolved.url,
-            ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-            }
+                PolicyCheckInput {
+                    tool_name: "recon_sse_stream",
+                    request_name: &req_spec.name,
+                    method: &resolved.method,
+                    env_name: &env_name,
+                    target_url: &resolved.url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
 
             let max_events = (args
                 .get("max_events")
@@ -1109,20 +1566,26 @@ async fn call_tool(
             } else {
                 HttpMethod::Post
             };
-            let (resolved, _) =
+            let (resolved, taints) =
                 template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
             let check_url = resolved
                 .url
                 .replacen("wss://", "https://", 1)
                 .replacen("ws://", "http://", 1);
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            let safe_url = scrub_text_secrets(&check_url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
                 &ws.config.agent_policy,
-                &policy_method,
-                &env_name,
-                &check_url,
-            ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-            }
+                PolicyCheckInput {
+                    tool_name: "recon_ws_exchange",
+                    request_name: &req_spec.name,
+                    method: &policy_method,
+                    env_name: &env_name,
+                    target_url: &check_url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
 
             let max_receive = (args
                 .get("max_receive")
@@ -1184,16 +1647,26 @@ async fn call_tool(
                 },
                 ..RequestSpec::default()
             };
-            let (resolved, _) =
+            let (resolved, taints) =
                 template::resolve_request(&check_req, env, None).map_err(|e| e.to_string())?;
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
                 &ws.config.agent_policy,
-                &check_req.method,
-                &env_name,
-                &resolved.url,
-            ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-            }
+                PolicyCheckInput {
+                    tool_name: "recon_graphql",
+                    request_name: if introspect {
+                        "GraphQL Introspect"
+                    } else {
+                        "GraphQL Query"
+                    },
+                    method: &check_req.method,
+                    env_name: &env_name,
+                    target_url: &resolved.url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
 
             if introspect {
                 let schema = Box::pin(introspect_graphql(
@@ -1293,16 +1766,22 @@ async fn call_tool(
                 url: endpoint.clone(),
                 ..RequestSpec::default()
             };
-            let (resolved, _) =
+            let (resolved, taints) =
                 template::resolve_request(&check_req, env, None).map_err(|e| e.to_string())?;
-            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+            let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+            enforce_policy_and_approval(
+                ctx,
                 &ws.config.agent_policy,
-                &HttpMethod::Post,
-                &env_name,
-                &resolved.url,
-            ) {
-                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
-            }
+                PolicyCheckInput {
+                    tool_name: "recon_grpc_call",
+                    request_name: &format!("{service}/{method}"),
+                    method: &HttpMethod::Post,
+                    env_name: &env_name,
+                    target_url: &resolved.url,
+                    safe_url: &safe_url,
+                },
+            )
+            .await?;
 
             let resp = Box::pin(invoke_grpc(
                 Some(&ctx.workspace_root),

@@ -233,6 +233,158 @@ pub struct LedgerVerification {
     pub head_hash: String,
 }
 
+/// Lifecycle state of a Human-in-the-Loop MCP execution approval gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    /// Waiting for human decision in UI/API.
+    Pending,
+    /// Human operator approved execution.
+    Approved,
+    /// Human operator denied execution.
+    Denied,
+    /// Timed out waiting for a decision.
+    Expired,
+}
+
+impl ApprovalStatus {
+    /// Canonical database status string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "approved" => Self::Approved,
+            "denied" => Self::Denied,
+            "expired" => Self::Expired,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Input payload to append an audit row to `agent_activity`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAgentActivity {
+    /// Agent label (e.g. `mcp-agent`).
+    pub actor_label: String,
+    /// MCP tool invoked (`recon_send_request`, `recon_run_flow`, etc.).
+    pub tool_name: String,
+    /// Target request or operation name.
+    pub request_name: String,
+    /// HTTP/protocol method.
+    pub method: String,
+    /// Active environment name.
+    pub env_name: String,
+    /// Resolved host/URL (secrets already masked if scrubbed).
+    pub url: String,
+    /// Policy decision (`allowed`, `denied`, `pending_approval`, `approved`, `expired`).
+    pub decision: String,
+    /// Optional human-readable guardrail/error reason.
+    pub reason: Option<String>,
+    /// Recorded flight run ID when executed.
+    pub run_id: Option<String>,
+    /// Linked `agent_approvals.id` if gated by approval.
+    pub approval_id: Option<String>,
+    /// Total PII/secret redactions applied during this invocation.
+    pub airlock_redactions: usize,
+}
+
+/// Persisted row from `agent_activity`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentActivityRecord {
+    /// Monotonic SQLite sequence.
+    pub seq: i64,
+    /// Unique UUID.
+    pub id: String,
+    /// UTC timestamp.
+    pub ts_utc: String,
+    /// Agent label.
+    pub actor_label: String,
+    /// Tool invoked.
+    pub tool_name: String,
+    /// Request or workflow name.
+    pub request_name: String,
+    /// Method string.
+    pub method: String,
+    /// Target environment.
+    pub env_name: String,
+    /// Target URL.
+    pub url: String,
+    /// Decision label.
+    pub decision: String,
+    /// Optional decision reason.
+    pub reason: Option<String>,
+    /// Linked run ID.
+    pub run_id: Option<String>,
+    /// Linked approval ID.
+    pub approval_id: Option<String>,
+    /// Count of redacted fields.
+    pub airlock_redactions: usize,
+}
+
+/// Input payload creating a pending Human-in-the-Loop approval gate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAgentApproval {
+    /// Seconds until automatic expiration.
+    pub timeout_secs: u64,
+    /// Agent label.
+    pub actor_label: String,
+    /// Tool awaiting approval.
+    pub tool_name: String,
+    /// Request/operation title.
+    pub request_name: String,
+    /// HTTP/protocol method.
+    pub method: String,
+    /// Environment name.
+    pub env_name: String,
+    /// Resolved target URL.
+    pub url: String,
+    /// Policy reason triggering the approval gate.
+    pub reason: String,
+}
+
+/// Persisted row from `agent_approvals`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentApprovalRecord {
+    /// Monotonic sequence.
+    pub seq: i64,
+    /// Unique approval ID.
+    pub id: String,
+    /// Creation timestamp.
+    pub ts_utc: String,
+    /// Expiration timestamp.
+    pub expires_at_utc: String,
+    /// Agent label.
+    pub actor_label: String,
+    /// Tool awaiting approval.
+    pub tool_name: String,
+    /// Request/operation title.
+    pub request_name: String,
+    /// Method string.
+    pub method: String,
+    /// Environment name.
+    pub env_name: String,
+    /// Target URL.
+    pub url: String,
+    /// Reason requiring approval.
+    pub reason: String,
+    /// Current status (`pending`, `approved`, `denied`, `expired`).
+    pub status: ApprovalStatus,
+    /// Operator identity if resolved.
+    pub decided_by: Option<String>,
+    /// Resolution timestamp.
+    pub decided_at_utc: Option<String>,
+    /// Optional operator note.
+    pub decision_note: Option<String>,
+}
+
 /// Stored binary response payload `(content_type, raw_bytes)`.
 pub type RunBlob = (Option<String>, Vec<u8>);
 
@@ -262,6 +414,34 @@ enum DbCmd {
     LatestSeq(oneshot::Sender<Result<i64>>),
     StoreRunBlob(String, Option<String>, Vec<u8>, oneshot::Sender<Result<()>>),
     GetRunBlob(String, oneshot::Sender<Result<Option<RunBlob>>>),
+    RecordAgentActivity(
+        Box<NewAgentActivity>,
+        oneshot::Sender<Result<AgentActivityRecord>>,
+    ),
+    ListAgentActivity(
+        usize,
+        Option<i64>,
+        oneshot::Sender<Result<Vec<AgentActivityRecord>>>,
+    ),
+    LatestActivitySeq(oneshot::Sender<Result<i64>>),
+    CreateAgentApproval(
+        Box<NewAgentApproval>,
+        oneshot::Sender<Result<AgentApprovalRecord>>,
+    ),
+    GetAgentApproval(String, oneshot::Sender<Result<Option<AgentApprovalRecord>>>),
+    ListAgentApprovals(
+        Option<String>,
+        usize,
+        oneshot::Sender<Result<Vec<AgentApprovalRecord>>>,
+    ),
+    DecideAgentApproval {
+        id: String,
+        approved: bool,
+        decided_by: String,
+        note: Option<String>,
+        reply: oneshot::Sender<Result<Option<AgentApprovalRecord>>>,
+    },
+    ExpireStaleApprovals(oneshot::Sender<Result<usize>>),
     Shutdown(oneshot::Sender<Result<()>>),
 }
 
@@ -345,6 +525,46 @@ impl FlightStore {
                         }
                         DbCmd::GetRunBlob(run_id, reply) => {
                             let _ = reply.send(handle_get_run_blob(&conn, &run_id));
+                        }
+                        DbCmd::RecordAgentActivity(act, reply) => {
+                            let _ = reply.send(handle_record_agent_activity(&conn, &act));
+                        }
+                        DbCmd::ListAgentActivity(limit, since_seq, reply) => {
+                            let _ = reply.send(handle_list_agent_activity(&conn, limit, since_seq));
+                        }
+                        DbCmd::LatestActivitySeq(reply) => {
+                            let _ = reply.send(handle_latest_activity_seq(&conn));
+                        }
+                        DbCmd::CreateAgentApproval(req, reply) => {
+                            let _ = reply.send(handle_create_agent_approval(&conn, &req));
+                        }
+                        DbCmd::GetAgentApproval(id, reply) => {
+                            let _ = reply.send(handle_get_agent_approval(&conn, &id));
+                        }
+                        DbCmd::ListAgentApprovals(status, limit, reply) => {
+                            let _ = reply.send(handle_list_agent_approvals(
+                                &conn,
+                                status.as_deref(),
+                                limit,
+                            ));
+                        }
+                        DbCmd::DecideAgentApproval {
+                            id,
+                            approved,
+                            decided_by,
+                            note,
+                            reply,
+                        } => {
+                            let _ = reply.send(handle_decide_agent_approval(
+                                &conn,
+                                &id,
+                                approved,
+                                &decided_by,
+                                note.as_deref(),
+                            ));
+                        }
+                        DbCmd::ExpireStaleApprovals(reply) => {
+                            let _ = reply.send(handle_expire_stale_approvals(&conn));
                         }
                         DbCmd::Shutdown(reply) => {
                             let res = conn
@@ -473,6 +693,83 @@ impl FlightStore {
     pub async fn get_run_blob(&self, run_id: &str) -> Result<Option<RunBlob>> {
         let rid = run_id.to_string();
         self.call(|reply| DbCmd::GetRunBlob(rid, reply)).await
+    }
+
+    /// Appends a live AI agent governance audit event to `agent_activity`.
+    pub async fn record_agent_activity(
+        &self,
+        activity: NewAgentActivity,
+    ) -> Result<AgentActivityRecord> {
+        let boxed = Box::new(activity);
+        self.call(|reply| DbCmd::RecordAgentActivity(boxed, reply))
+            .await
+    }
+
+    /// Lists recent AI agent governance events (or events strictly newer than `since_seq`).
+    pub async fn list_agent_activity(
+        &self,
+        limit: usize,
+        since_seq: Option<i64>,
+    ) -> Result<Vec<AgentActivityRecord>> {
+        self.call(|reply| DbCmd::ListAgentActivity(limit, since_seq, reply))
+            .await
+    }
+
+    /// Returns the latest `agent_activity.seq` value (0 when empty).
+    pub async fn latest_activity_seq(&self) -> Result<i64> {
+        self.call(DbCmd::LatestActivitySeq).await
+    }
+
+    /// Creates a pending Human-in-the-Loop approval gate in SQLite WAL.
+    pub async fn create_agent_approval(
+        &self,
+        approval: NewAgentApproval,
+    ) -> Result<AgentApprovalRecord> {
+        let boxed = Box::new(approval);
+        self.call(|reply| DbCmd::CreateAgentApproval(boxed, reply))
+            .await
+    }
+
+    /// Reads an approval record by ID (expiring stale pending rows first).
+    pub async fn get_agent_approval(&self, id: &str) -> Result<Option<AgentApprovalRecord>> {
+        let aid = id.to_string();
+        self.call(|reply| DbCmd::GetAgentApproval(aid, reply)).await
+    }
+
+    /// Lists recent approval gates (optionally filtered by status string).
+    pub async fn list_agent_approvals(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentApprovalRecord>> {
+        let status_owned = status.map(ToString::to_string);
+        self.call(|reply| DbCmd::ListAgentApprovals(status_owned, limit, reply))
+            .await
+    }
+
+    /// Records a human decision (`approved` or `denied`) on a pending approval gate.
+    pub async fn decide_agent_approval(
+        &self,
+        id: &str,
+        approved: bool,
+        decided_by: &str,
+        note: Option<String>,
+    ) -> Result<Option<AgentApprovalRecord>> {
+        let id_owned = id.to_string();
+        let by_owned = decided_by.to_string();
+        self.call(|reply| DbCmd::DecideAgentApproval {
+            id: id_owned,
+            approved,
+            decided_by: by_owned,
+            note,
+            reply,
+        })
+        .await
+    }
+
+    /// Expires any `pending` approval whose `expires_at_utc` timestamp has elapsed.
+    pub async fn expire_stale_approvals(&self) -> Result<usize> {
+        self.call(DbCmd::ExpireStaleApprovals).await
     }
 
     /// Flushes WAL cleanly and shuts down the background DB worker.
@@ -1019,4 +1316,281 @@ fn handle_get_run_blob(conn: &Connection, run_id: &str) -> Result<Option<RunBlob
     )
     .optional()
     .map_err(FlightError::from)
+}
+
+fn map_activity_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentActivityRecord> {
+    Ok(AgentActivityRecord {
+        seq: r.get(0)?,
+        id: r.get(1)?,
+        ts_utc: r.get(2)?,
+        actor_label: r.get(3)?,
+        tool_name: r.get(4)?,
+        request_name: r.get(5)?,
+        method: r.get(6)?,
+        env_name: r.get(7)?,
+        url: r.get(8)?,
+        decision: r.get(9)?,
+        reason: r.get(10)?,
+        run_id: r.get(11)?,
+        approval_id: r.get(12)?,
+        airlock_redactions: usize::try_from(r.get::<_, i64>(13)?.max(0)).unwrap_or(0),
+    })
+}
+
+fn handle_record_agent_activity(
+    conn: &Connection,
+    act: &NewAgentActivity,
+) -> Result<AgentActivityRecord> {
+    let id = Uuid::now_v7().to_string();
+    let ts_utc = Utc::now().to_rfc3339();
+    let redactions = i64::try_from(act.airlock_redactions).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO agent_activity (
+            id, ts_utc, actor_label, tool_name, request_name, method,
+            env_name, url, decision, reason, run_id, approval_id, airlock_redactions
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            &id,
+            &ts_utc,
+            &act.actor_label,
+            &act.tool_name,
+            &act.request_name,
+            &act.method,
+            &act.env_name,
+            &act.url,
+            &act.decision,
+            &act.reason,
+            &act.run_id,
+            &act.approval_id,
+            redactions
+        ],
+    )?;
+    let seq = conn.last_insert_rowid();
+    Ok(AgentActivityRecord {
+        seq,
+        id,
+        ts_utc,
+        actor_label: act.actor_label.clone(),
+        tool_name: act.tool_name.clone(),
+        request_name: act.request_name.clone(),
+        method: act.method.clone(),
+        env_name: act.env_name.clone(),
+        url: act.url.clone(),
+        decision: act.decision.clone(),
+        reason: act.reason.clone(),
+        run_id: act.run_id.clone(),
+        approval_id: act.approval_id.clone(),
+        airlock_redactions: act.airlock_redactions,
+    })
+}
+
+fn handle_list_agent_activity(
+    conn: &Connection,
+    limit: usize,
+    since_seq: Option<i64>,
+) -> Result<Vec<AgentActivityRecord>> {
+    let limit_i64 = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+    let mut rows = Vec::new();
+    if let Some(after) = since_seq {
+        let mut stmt = conn.prepare(
+            "SELECT seq, id, ts_utc, actor_label, tool_name, request_name, method,
+                    env_name, url, decision, reason, run_id, approval_id, airlock_redactions
+             FROM agent_activity
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let mapped = stmt.query_map(params![after, limit_i64], map_activity_row)?;
+        for item in mapped {
+            rows.push(item?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, id, ts_utc, actor_label, tool_name, request_name, method,
+                    env_name, url, decision, reason, run_id, approval_id, airlock_redactions
+             FROM agent_activity
+             ORDER BY seq DESC
+             LIMIT ?1",
+        )?;
+        let mapped = stmt.query_map(params![limit_i64], map_activity_row)?;
+        for item in mapped {
+            rows.push(item?);
+        }
+    }
+    Ok(rows)
+}
+
+fn handle_latest_activity_seq(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM agent_activity",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(FlightError::from)
+}
+
+fn map_approval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentApprovalRecord> {
+    let raw_status: String = r.get(11)?;
+    Ok(AgentApprovalRecord {
+        seq: r.get(0)?,
+        id: r.get(1)?,
+        ts_utc: r.get(2)?,
+        expires_at_utc: r.get(3)?,
+        actor_label: r.get(4)?,
+        tool_name: r.get(5)?,
+        request_name: r.get(6)?,
+        method: r.get(7)?,
+        env_name: r.get(8)?,
+        url: r.get(9)?,
+        reason: r.get(10)?,
+        status: ApprovalStatus::parse(&raw_status),
+        decided_by: r.get(12)?,
+        decided_at_utc: r.get(13)?,
+        decision_note: r.get(14)?,
+    })
+}
+
+fn handle_expire_stale_approvals(conn: &Connection) -> Result<usize> {
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let mut stmt =
+        conn.prepare("SELECT id, expires_at_utc FROM agent_approvals WHERE status = 'pending'")?;
+    let pending: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut expired = 0usize;
+    for (id, exp_str) in pending {
+        let should_expire = chrono::DateTime::parse_from_rfc3339(&exp_str)
+            .is_ok_and(|dt| dt.with_timezone(&Utc) <= now);
+        if should_expire {
+            expired += conn.execute(
+                "UPDATE agent_approvals
+                 SET status = 'expired', decided_at_utc = ?1
+                 WHERE id = ?2 AND status = 'pending'",
+                params![&now_str, &id],
+            )?;
+        }
+    }
+    Ok(expired)
+}
+
+fn handle_create_agent_approval(
+    conn: &Connection,
+    req: &NewAgentApproval,
+) -> Result<AgentApprovalRecord> {
+    let id = Uuid::now_v7().to_string();
+    let now = Utc::now();
+    let ts_utc = now.to_rfc3339();
+    let timeout = i64::try_from(req.timeout_secs.max(1)).unwrap_or(60);
+    let expires_at_utc = (now + chrono::Duration::seconds(timeout)).to_rfc3339();
+    conn.execute(
+        "INSERT INTO agent_approvals (
+            id, ts_utc, expires_at_utc, actor_label, tool_name, request_name,
+            method, env_name, url, reason, status
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending')",
+        params![
+            &id,
+            &ts_utc,
+            &expires_at_utc,
+            &req.actor_label,
+            &req.tool_name,
+            &req.request_name,
+            &req.method,
+            &req.env_name,
+            &req.url,
+            &req.reason
+        ],
+    )?;
+    let seq = conn.last_insert_rowid();
+    Ok(AgentApprovalRecord {
+        seq,
+        id,
+        ts_utc,
+        expires_at_utc,
+        actor_label: req.actor_label.clone(),
+        tool_name: req.tool_name.clone(),
+        request_name: req.request_name.clone(),
+        method: req.method.clone(),
+        env_name: req.env_name.clone(),
+        url: req.url.clone(),
+        reason: req.reason.clone(),
+        status: ApprovalStatus::Pending,
+        decided_by: None,
+        decided_at_utc: None,
+        decision_note: None,
+    })
+}
+
+fn handle_get_agent_approval(conn: &Connection, id: &str) -> Result<Option<AgentApprovalRecord>> {
+    let _ = handle_expire_stale_approvals(conn)?;
+    conn.query_row(
+        "SELECT seq, id, ts_utc, expires_at_utc, actor_label, tool_name, request_name,
+                method, env_name, url, reason, status, decided_by, decided_at_utc, decision_note
+         FROM agent_approvals
+         WHERE id = ?1",
+        params![id],
+        map_approval_row,
+    )
+    .optional()
+    .map_err(FlightError::from)
+}
+
+fn handle_list_agent_approvals(
+    conn: &Connection,
+    status: Option<&str>,
+    limit: usize,
+) -> Result<Vec<AgentApprovalRecord>> {
+    let _ = handle_expire_stale_approvals(conn)?;
+    let limit_i64 = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+    let mut rows = Vec::new();
+    if let Some(st) = status {
+        let mut stmt = conn.prepare(
+            "SELECT seq, id, ts_utc, expires_at_utc, actor_label, tool_name, request_name,
+                    method, env_name, url, reason, status, decided_by, decided_at_utc, decision_note
+             FROM agent_approvals
+             WHERE status = ?1
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let mapped = stmt.query_map(params![st, limit_i64], map_approval_row)?;
+        for item in mapped {
+            rows.push(item?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, id, ts_utc, expires_at_utc, actor_label, tool_name, request_name,
+                    method, env_name, url, reason, status, decided_by, decided_at_utc, decision_note
+             FROM agent_approvals
+             ORDER BY seq DESC
+             LIMIT ?1",
+        )?;
+        let mapped = stmt.query_map(params![limit_i64], map_approval_row)?;
+        for item in mapped {
+            rows.push(item?);
+        }
+    }
+    Ok(rows)
+}
+
+fn handle_decide_agent_approval(
+    conn: &Connection,
+    id: &str,
+    approved: bool,
+    decided_by: &str,
+    note: Option<&str>,
+) -> Result<Option<AgentApprovalRecord>> {
+    let _ = handle_expire_stale_approvals(conn)?;
+    let new_status = if approved {
+        ApprovalStatus::Approved.as_str()
+    } else {
+        ApprovalStatus::Denied.as_str()
+    };
+    let now_str = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE agent_approvals
+         SET status = ?1, decided_by = ?2, decided_at_utc = ?3, decision_note = ?4
+         WHERE id = ?5 AND status = 'pending'",
+        params![new_status, decided_by, &now_str, note, id],
+    )?;
+    handle_get_agent_approval(conn, id)
 }

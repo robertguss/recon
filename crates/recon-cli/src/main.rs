@@ -53,10 +53,12 @@ use std::process::ExitCode;
 
 mod output;
 mod reporters;
+mod setup_mcp;
 mod skill;
 
 use output::{ErrorEnvelope, OutputFormat, emit_error};
 use reporters::{TestCaseReport, render_junit_xml, render_markdown_summary};
+use setup_mcp::{DoctorArgs, SetupMcpArgs, cmd_doctor, cmd_setup_mcp};
 
 #[derive(Parser)]
 #[command(
@@ -284,6 +286,10 @@ enum Commands {
     Mcp,
     /// Print or install Recon's bundled SKILL.md for AI agents.
     Skill(SkillArgs),
+    /// Print or write MCP client configuration snippets (`claude`, `cursor`, `windsurf`, `zed`, `vscode`).
+    SetupMcp(SetupMcpArgs),
+    /// Diagnose local `.recon.toml`, `.http` collections, Airlock rules, Flight DB ledger & sockets.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Args)]
@@ -1064,6 +1070,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Skill(args) => cmd_skill(args),
+        Commands::SetupMcp(args) => cmd_setup_mcp(&cli.workspace, args, fmt),
+        Commands::Doctor(args) => cmd_doctor(&cli.workspace, &cli.salt, args, fmt).await,
     }
 }
 
@@ -1080,7 +1088,9 @@ fn cmd_init(root: &Path, args: InitArgs, fmt: OutputFormat) -> Result<ExitCode> 
             .to_string(),
         ..WorkspaceConfig::default()
     };
-    if !args.demo {
+    if args.demo {
+        cfg.agent_policy.require_approval_for_mutations = true;
+    } else {
         cfg.mask_config = None;
     }
 

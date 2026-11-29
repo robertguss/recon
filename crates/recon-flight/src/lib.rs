@@ -8,6 +8,7 @@ pub mod store;
 
 pub use error::{FlightError, Result};
 pub use store::{
-    ActorKind, FlightQuery, FlightStore, LedgerVerification, NewRunRecord, RunRecord, RunSummary,
-    VolatileIgnoreRule,
+    ActorKind, AgentActivityRecord, AgentApprovalRecord, ApprovalStatus, FlightQuery, FlightStore,
+    LedgerVerification, NewAgentActivity, NewAgentApproval, NewRunRecord, RunBlob, RunRecord,
+    RunSummary, VolatileIgnoreRule,
 };

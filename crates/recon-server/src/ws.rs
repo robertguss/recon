@@ -2,7 +2,7 @@ use crate::ServerState;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use recon_flight::RunSummary;
+use recon_flight::{AgentActivityRecord, AgentApprovalRecord, RunSummary};
 use serde::Serialize;
 
 /// Live WebSocket event pushed to connected UI clients.
@@ -20,6 +20,21 @@ pub enum LiveEvent {
         root: String,
         /// Workspace display title.
         name: String,
+    },
+    /// New AI agent governance activity event logged in SQLite WAL.
+    AgentActivity {
+        /// Activity row.
+        activity: Box<AgentActivityRecord>,
+    },
+    /// Human-in-the-Loop approval gate requested by a live MCP agent.
+    AgentApprovalRequested {
+        /// Pending approval row.
+        approval: Box<AgentApprovalRecord>,
+    },
+    /// Human-in-the-Loop approval gate approved, denied, or expired.
+    AgentApprovalResolved {
+        /// Resolved approval row.
+        approval: Box<AgentApprovalRecord>,
     },
     /// Heartbeat ping.
     Heartbeat {

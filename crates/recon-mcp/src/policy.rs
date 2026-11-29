@@ -8,6 +8,11 @@ use url::Url;
 pub enum PolicyDecision {
     /// Permitted under policy.
     Allow,
+    /// Requires live Human-in-the-Loop operator approval before execution.
+    RequireApproval {
+        /// Exact policy rule requesting operator confirmation.
+        reason: String,
+    },
     /// Denied before connecting, with remediation guidance.
     Deny {
         /// Exact policy rule triggered.
@@ -42,33 +47,54 @@ impl AgentPolicyEvaluator {
             }
         }
 
+        let requires_env_approval = policy
+            .require_approval_envs
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(env_name));
+
         if !method.is_mutating() {
-            if policy.allow_read_only {
-                return PolicyDecision::Allow;
+            if !policy.allow_read_only {
+                return PolicyDecision::Deny {
+                    reason: "agent_policy.allow_read_only is disabled".to_string(),
+                };
             }
-            return PolicyDecision::Deny {
-                reason: "agent_policy.allow_read_only is disabled".to_string(),
-            };
+            if requires_env_approval {
+                return PolicyDecision::RequireApproval {
+                    reason: format!(
+                        "env `{env_name}` is listed in `agent_policy.require_approval_envs` and requires human approval before {} `{host}`",
+                        method.as_str()
+                    ),
+                };
+            }
+            return PolicyDecision::Allow;
         }
 
         let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
-        if is_loopback && policy.allow_local_mutations {
-            return PolicyDecision::Allow;
-        }
-        if policy
-            .allow_mutating_envs
-            .iter()
-            .any(|e| e.eq_ignore_ascii_case(env_name))
-        {
-            return PolicyDecision::Allow;
+        let mut_permitted = (is_loopback && policy.allow_local_mutations)
+            || policy
+                .allow_mutating_envs
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(env_name));
+
+        if !mut_permitted {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "Agent guardrail blocked mutating {} call against env `{env_name}` (`{host}`). Only loopback targets or envs explicitly listed in `agent_policy.allow_mutating_envs` permit mutations.",
+                    method.as_str()
+                ),
+            };
         }
 
-        PolicyDecision::Deny {
-            reason: format!(
-                "Agent guardrail blocked mutating {} call against env `{env_name}` (`{host}`). Only loopback targets or envs explicitly listed in `agent_policy.allow_mutating_envs` permit mutations.",
-                method.as_str()
-            ),
+        if policy.require_approval_for_mutations || requires_env_approval {
+            return PolicyDecision::RequireApproval {
+                reason: format!(
+                    "Mutating {} request to `{host}` in env `{env_name}` requires live operator approval under `agent_policy`.",
+                    method.as_str()
+                ),
+            };
         }
+
+        PolicyDecision::Allow
     }
 
     /// Checks whether an AI agent acting over MCP is authorized to run a load test against `env_name` / `target_url`.
@@ -118,4 +144,71 @@ fn host_matches(host: &str, pattern: &str) -> bool {
         return host == suffix || host.ends_with(&format!(".{suffix}"));
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_approval_applies_after_hard_denies() {
+        let mut policy = AgentPolicy {
+            require_approval_for_mutations: true,
+            blocked_hosts: vec!["169.254.169.254".to_string()],
+            require_approval_envs: vec!["prod".to_string()],
+            ..AgentPolicy::default()
+        };
+
+        assert_eq!(
+            AgentPolicyEvaluator::evaluate(
+                &policy,
+                &HttpMethod::Get,
+                "local",
+                "http://127.0.0.1:8787/v1/students"
+            ),
+            PolicyDecision::Allow
+        );
+
+        assert!(matches!(
+            AgentPolicyEvaluator::evaluate(
+                &policy,
+                &HttpMethod::Post,
+                "local",
+                "http://127.0.0.1:8787/v1/enrollments"
+            ),
+            PolicyDecision::RequireApproval { .. }
+        ));
+
+        // Hard deny always wins over RequireApproval.
+        assert!(matches!(
+            AgentPolicyEvaluator::evaluate(
+                &policy,
+                &HttpMethod::Post,
+                "prod",
+                "https://api.example.com/v1/users"
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            AgentPolicyEvaluator::evaluate(
+                &policy,
+                &HttpMethod::Get,
+                "local",
+                "http://169.254.169.254/latest/meta-data"
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Read-only GET on require_approval_envs prompts for approval unless blocked.
+        policy.require_approval_for_mutations = false;
+        assert!(matches!(
+            AgentPolicyEvaluator::evaluate(
+                &policy,
+                &HttpMethod::Get,
+                "prod",
+                "https://api.example.com/v1/users"
+            ),
+            PolicyDecision::RequireApproval { .. }
+        ));
+    }
 }

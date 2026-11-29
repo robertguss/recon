@@ -13,6 +13,11 @@ import { Sidebar } from './components/Sidebar';
 import { TabBar } from './components/TabBar';
 import { TopBar } from './components/TopBar';
 
+const AgentActivityDrawer = lazy(() =>
+  import('./components/AgentActivityDrawer').then((m) => ({
+    default: m.AgentActivityDrawer,
+  })),
+);
 const AuthVaultModal = lazy(() =>
   import('./components/AuthVaultModal').then((m) => ({ default: m.AuthVaultModal })),
 );
@@ -43,6 +48,8 @@ const WorkspaceSettingsModal = lazy(() =>
   })),
 );
 import type {
+  AgentActivityRecord,
+  AgentApprovalRecord,
   AirlockOutput,
   DecodedJwt,
   DiscoveredRoute,
@@ -166,6 +173,9 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<WorkspaceSettingsTab>('environments');
   const [codeSnippetOpen, setCodeSnippetOpen] = useState(false);
+  const [agentDrawerOpen, setAgentDrawerOpen] = useState(false);
+  const [agentActivity, setAgentActivity] = useState<AgentActivityRecord[]>([]);
+  const [agentApprovals, setAgentApprovals] = useState<AgentApprovalRecord[]>([]);
   const [mockActive, setMockActive] = useState(false);
   const [shadowActive, setShadowActive] = useState(false);
   const [firewallViolations, setFirewallViolations] = useState<SecretViolation[] | null>(null);
@@ -284,6 +294,14 @@ export function App() {
         void reconApi
           .drift()
           .then((d) => setDriftReport(d.drift))
+          .catch(() => {});
+        void reconApi
+          .agentActivity()
+          .then((a) => setAgentActivity(a.activity))
+          .catch(() => {});
+        void reconApi
+          .agentApprovals()
+          .then((a) => setAgentApprovals(a.approvals))
           .catch(() => {});
       } catch (e) {
         showToast(`Load error: ${String(e)}`);
@@ -423,10 +441,59 @@ export function App() {
       (info) => {
         void loadWorkspace(true);
         showToast(`Workspace switched to ${info.name}`);
+      },
+      {
+        onAgentActivity: (act) => {
+          setAgentActivity((prev) =>
+            prev.some((a) => a.id === act.id) ? prev : [act, ...prev].slice(0, 100)
+          );
+        },
+        onApprovalRequested: (ap) => {
+          setAgentApprovals((prev) => [ap, ...prev.filter((x) => x.id !== ap.id)]);
+          showToast(`Agent requested approval: ${ap.method} ${ap.request_name}`);
+        },
+        onApprovalResolved: (ap) => {
+          setAgentApprovals((prev) =>
+            prev.some((x) => x.id === ap.id)
+              ? prev.map((x) => (x.id === ap.id ? ap : x))
+              : [ap, ...prev]
+          );
+        },
       }
     );
     return disconnect;
   }, [loadWorkspace, showToast]);
+
+  const refreshAgentGovernance = useCallback(async () => {
+    const [actRes, apRes] = await Promise.all([
+      reconApi.agentActivity(),
+      reconApi.agentApprovals(),
+    ]);
+    setAgentActivity(actRes.activity);
+    setAgentApprovals(apRes.approvals);
+  }, []);
+
+  const handleDecideApproval = useCallback(
+    async (id: string, approved: boolean, note?: string) => {
+      try {
+        const res = await reconApi.decideAgentApproval(id, approved, note);
+        setAgentApprovals((prev) =>
+          prev.some((x) => x.id === id)
+            ? prev.map((x) => (x.id === id ? res.approval : x))
+            : [res.approval, ...prev]
+        );
+        showToast(approved ? 'Approved MCP agent call' : 'Denied MCP agent call');
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const pendingApprovals = useMemo(
+    () => agentApprovals.filter((a) => a.status === 'pending'),
+    [agentApprovals]
+  );
 
   const handleSend = useCallback(
     async (overrideOnce = false) => {
@@ -815,6 +882,11 @@ export function App() {
       run: () => setCodeSnippetOpen(true),
     },
     {
+      id: 'agent-drawer',
+      label: 'Open Live Agent Activity & Approval Gate',
+      run: () => setAgentDrawerOpen(true),
+    },
+    {
       id: 'theme',
       label: `Switch to ${theme === 'dark' ? 'Light' : 'Obsidian Dark'} Theme`,
       run: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
@@ -851,6 +923,8 @@ export function App() {
           setSettingsTab('environments');
           setSettingsOpen(true);
         }}
+        pendingApprovalsCount={pendingApprovals.length}
+        onOpenAgentDrawer={() => setAgentDrawerOpen(true)}
         environments={envs}
         activeEnv={activeEnv}
         onSelectEnv={setActiveEnv}
@@ -870,6 +944,60 @@ export function App() {
         }}
         studioActive={mockActive || shadowActive}
       />
+
+      {pendingApprovals.length > 0 && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-1.5 border-b text-[12px]"
+          style={{
+            background: 'var(--warning-soft)',
+            borderColor: 'rgba(242,184,75,0.45)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="mono font-semibold" style={{ color: 'var(--warning)' }}>
+              AGENT APPROVAL REQUIRED ({pendingApprovals.length})
+            </span>
+            <span className="truncate">
+              {pendingApprovals[0].method} {pendingApprovals[0].request_name} ({pendingApprovals[0].env_name})
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleDecideApproval(pendingApprovals[0].id, true)}
+              className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+              style={{ background: 'var(--success)', color: '#fff' }}
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDecideApproval(pendingApprovals[0].id, false)}
+              className="rounded border px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+              style={{
+                background: 'var(--bg-canvas)',
+                borderColor: 'var(--danger)',
+                color: 'var(--danger)',
+              }}
+            >
+              Deny
+            </button>
+            <button
+              type="button"
+              onClick={() => setAgentDrawerOpen(true)}
+              className="rounded border px-2 py-0.5 text-[11px] cursor-pointer"
+              style={{
+                background: 'var(--bg-surface)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              Inspect
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-1 min-h-0">
         <Sidebar
@@ -1092,6 +1220,16 @@ export function App() {
             request={activeRequest}
             activeEnv={activeEnv}
             onClose={() => setCodeSnippetOpen(false)}
+          />
+        )}
+        {agentDrawerOpen && (
+          <AgentActivityDrawer
+            open={agentDrawerOpen}
+            activity={agentActivity}
+            approvals={agentApprovals}
+            onDecide={handleDecideApproval}
+            onRefresh={refreshAgentGovernance}
+            onClose={() => setAgentDrawerOpen(false)}
           />
         )}
       </Suspense>

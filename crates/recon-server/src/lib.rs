@@ -12,7 +12,7 @@ use axum::Router;
 use axum::routing::{delete, get, post};
 use recon_airlock::{MaskConfig, MaskEngine};
 use recon_core::Workspace;
-use recon_flight::{FlightQuery, FlightStore};
+use recon_flight::{ApprovalStatus, FlightQuery, FlightStore};
 use recon_proto::WsSession;
 use recon_proxy::{RunningMockServer, RunningShadowProxy};
 use recon_scan::ScanReport;
@@ -332,6 +332,7 @@ pub async fn start_server_with_options(
     let (events_tx, _) = broadcast::channel::<LiveEvent>(128);
 
     let initial_seq = ctx.flight.latest_seq().await.unwrap_or(0);
+    let initial_activity_seq = ctx.flight.latest_activity_seq().await.unwrap_or(0);
     let state = ServerState {
         ctx: Arc::new(RwLock::new(ctx)),
         wire: Arc::new(RwLock::new(wire)),
@@ -351,9 +352,11 @@ pub async fn start_server_with_options(
     };
 
     // Lightweight cross-process WAL tailer so external `recon mcp` / `recon send` calls
-    // stream live into any connected WebSocket UI automatically across workspace switches.
+    // and Human-in-the-Loop approval gates stream live into connected WebSocket UIs.
     let mut active_root = canonical_root;
     let mut last_seq = initial_seq;
+    let mut last_activity_seq = initial_activity_seq;
+    let mut known_approvals: HashMap<String, ApprovalStatus> = HashMap::new();
     let watcher_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(350));
@@ -363,6 +366,8 @@ pub async fn start_server_with_options(
             if ctx_snap.workspace_root != active_root {
                 active_root = ctx_snap.workspace_root;
                 last_seq = ctx_snap.flight.latest_seq().await.unwrap_or(0);
+                last_activity_seq = ctx_snap.flight.latest_activity_seq().await.unwrap_or(0);
+                known_approvals.clear();
                 continue;
             }
             if let Ok(cur_seq) = ctx_snap.flight.latest_seq().await
@@ -385,6 +390,48 @@ pub async fn start_server_with_options(
                     }
                 }
                 last_seq = cur_seq;
+            }
+            if let Ok(cur_act_seq) = ctx_snap.flight.latest_activity_seq().await
+                && cur_act_seq > last_activity_seq
+                && let Ok(events) = ctx_snap
+                    .flight
+                    .list_agent_activity(25, Some(last_activity_seq))
+                    .await
+            {
+                for act in events {
+                    last_activity_seq = last_activity_seq.max(act.seq);
+                    let _ = watcher_state.events_tx.send(LiveEvent::AgentActivity {
+                        activity: Box::new(act),
+                    });
+                }
+            }
+            if let Ok(approvals) = ctx_snap.flight.list_agent_approvals(None, 30).await {
+                if known_approvals.len() > 200 {
+                    known_approvals.clear();
+                }
+                for ap in approvals.into_iter().rev() {
+                    let prev = known_approvals.get(&ap.id).copied();
+                    match (prev, ap.status) {
+                        (None, ApprovalStatus::Pending) => {
+                            let _ =
+                                watcher_state
+                                    .events_tx
+                                    .send(LiveEvent::AgentApprovalRequested {
+                                        approval: Box::new(ap.clone()),
+                                    });
+                        }
+                        (Some(ApprovalStatus::Pending), st) if st != ApprovalStatus::Pending => {
+                            let _ =
+                                watcher_state
+                                    .events_tx
+                                    .send(LiveEvent::AgentApprovalResolved {
+                                        approval: Box::new(ap.clone()),
+                                    });
+                        }
+                        _ => {}
+                    }
+                    known_approvals.insert(ap.id, ap.status);
+                }
             }
         }
     });
@@ -557,6 +604,18 @@ pub fn build_router(state: ServerState) -> Router {
         .route(
             "/api/v1/workspaces/pick",
             post(routes::pick_workspace_handler),
+        )
+        .route(
+            "/api/v1/agent/activity",
+            get(routes::list_agent_activity_handler),
+        )
+        .route(
+            "/api/v1/agent/approvals",
+            get(routes::list_agent_approvals_handler),
+        )
+        .route(
+            "/api/v1/agent/approvals/{id}/decide",
+            post(routes::decide_agent_approval_handler),
         )
         .route(
             "/_sandbox/oauth/authorize",

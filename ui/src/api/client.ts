@@ -1,4 +1,6 @@
 import type {
+  AgentActivityRecord,
+  AgentApprovalRecord,
   AgentPolicy,
   AirlockOutput,
   BugCapsule,
@@ -593,11 +595,41 @@ export const reconApi = {
       method: 'POST',
       body: JSON.stringify({}),
     }),
+
+  agentActivity: (limit = 50): Promise<{ activity: AgentActivityRecord[] }> =>
+    apiFetch(`/api/v1/agent/activity?limit=${limit}`),
+
+  agentApprovals: (
+    status?: string,
+    limit = 30
+  ): Promise<{ approvals: AgentApprovalRecord[] }> => {
+    const qs = status
+      ? `?status=${encodeURIComponent(status)}&limit=${limit}`
+      : `?limit=${limit}`;
+    return apiFetch(`/api/v1/agent/approvals${qs}`);
+  },
+
+  decideAgentApproval: (
+    id: string,
+    approved: boolean,
+    note?: string
+  ): Promise<{ approval: AgentApprovalRecord }> =>
+    apiFetch(`/api/v1/agent/approvals/${encodeURIComponent(id)}/decide`, {
+      method: 'POST',
+      body: JSON.stringify(note ? { approved, note } : { approved }),
+    }),
 };
+
+export interface LiveEventHandlers {
+  onAgentActivity?: (activity: AgentActivityRecord) => void;
+  onApprovalRequested?: (approval: AgentApprovalRecord) => void;
+  onApprovalResolved?: (approval: AgentApprovalRecord) => void;
+}
 
 export function connectLiveEvents(
   onRun: (summary: RunSummary) => void,
-  onWorkspaceSwitched?: (info: { root: string; name: string }) => void
+  onWorkspaceSwitched?: (info: { root: string; name: string }) => void,
+  handlers?: LiveEventHandlers
 ): () => void {
   let closed = false;
   let socket: WebSocket | null = null;
@@ -618,6 +650,8 @@ export function connectLiveEvents(
           summary?: RunSummary;
           root?: string;
           name?: string;
+          activity?: AgentActivityRecord;
+          approval?: AgentApprovalRecord;
         };
         if (msg.type === 'run_recorded' && msg.summary) {
           onRun(msg.summary);
@@ -627,6 +661,12 @@ export function connectLiveEvents(
           typeof msg.name === 'string'
         ) {
           onWorkspaceSwitched?.({ root: msg.root, name: msg.name });
+        } else if (msg.type === 'agent_activity' && msg.activity) {
+          handlers?.onAgentActivity?.(msg.activity);
+        } else if (msg.type === 'agent_approval_requested' && msg.approval) {
+          handlers?.onApprovalRequested?.(msg.approval);
+        } else if (msg.type === 'agent_approval_resolved' && msg.approval) {
+          handlers?.onApprovalResolved?.(msg.approval);
         }
       } catch {
         // ignore non-JSON frame

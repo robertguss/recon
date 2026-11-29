@@ -1730,5 +1730,75 @@ async fn server_phase10_config_crud_and_binary_blobs() {
             && h.value.contains(".png")
     }));
 
+    // 5. Phase 11: Agent governance activity, approvals, and CSRF-protected human decision.
+    let ap = running
+        .state
+        .flight()
+        .create_agent_approval(recon_flight::NewAgentApproval {
+            timeout_secs: 60,
+            actor_label: "claude-code".to_string(),
+            tool_name: "recon_send_request".to_string(),
+            request_name: "Enroll Student".to_string(),
+            method: "POST".to_string(),
+            env_name: "local".to_string(),
+            url: format!("{base}/_sandbox/local/v1/enrollments"),
+            reason: "Mutation requires operator approval".to_string(),
+        })
+        .await
+        .unwrap();
+    let _ = running
+        .state
+        .flight()
+        .record_agent_activity(recon_flight::NewAgentActivity {
+            actor_label: "claude-code".to_string(),
+            tool_name: "recon_send_request".to_string(),
+            request_name: "Enroll Student".to_string(),
+            method: "POST".to_string(),
+            env_name: "local".to_string(),
+            url: format!("{base}/_sandbox/local/v1/enrollments"),
+            decision: "pending_approval".to_string(),
+            reason: Some("Waiting".to_string()),
+            run_id: None,
+            approval_id: Some(ap.id.clone()),
+            airlock_redactions: 0,
+        })
+        .await
+        .unwrap();
+
+    let (r_act, t_act) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Get,
+            format!("{base}/api/v1/agent/activity"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let act_res = client
+        .send(recon_airlock::inspect_outbound(r_act, t_act).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(act_res.status, 200);
+    assert!(act_res.body_text.contains("Enroll Student"));
+
+    let (r_dec, t_dec) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/agent/approvals/{}/decide", ap.id),
+            Some(json!({ "approved": true, "note": "Verified locally" })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let dec_res = client
+        .send(recon_airlock::inspect_outbound(r_dec, t_dec).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(dec_res.status, 200);
+    let dec_json: Value = serde_json::from_str(&dec_res.body_text).unwrap();
+    assert_eq!(dec_json["approval"]["status"], "approved");
+
     running.task.abort();
 }

@@ -815,3 +815,78 @@ async fn cli_transport_flags_cookie_jar_proxy_and_network_json_work() {
 
     proxy_task.await.unwrap();
 }
+
+#[test]
+fn cli_setup_mcp_and_doctor_commands() {
+    let dir = tempdir().unwrap();
+
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(dir.path())
+        .args(["init", "--demo", "--format", "json"])
+        .assert()
+        .success();
+
+    // Dry-run JSON output contains mcpServers.recon
+    let dry = recon_cmd()
+        .args(["--workspace"])
+        .arg(dir.path())
+        .args(["setup-mcp", "--client", "cursor", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json[0]["client"], "cursor");
+    assert_eq!(dry_json[0]["written"], false);
+    assert!(dry_json[0]["snippet"]["mcpServers"]["recon"]["command"].is_string());
+
+    // Write merges without clobbering existing MCP servers.
+    let cfg_path = dir.path().join("custom-mcp.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "mcpServers": {
+                "other-server": { "command": "npx", "args": ["foo"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(dir.path())
+        .args([
+            "setup-mcp",
+            "--client",
+            "claude",
+            "--write",
+            "--config-path",
+        ])
+        .arg(&cfg_path)
+        .args(["--format", "json"])
+        .assert()
+        .success();
+
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(merged["mcpServers"]["other-server"].is_object());
+    assert!(
+        merged["mcpServers"]["recon"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "mcp")
+    );
+
+    // recon doctor reports healthy JSON.
+    let doc = recon_cmd()
+        .args(["--workspace"])
+        .arg(dir.path())
+        .args(["doctor", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(doc.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["healthy"], true);
+}

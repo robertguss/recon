@@ -104,3 +104,63 @@ async fn fts5_search_and_sha256_tamper_detection() {
 
     store2.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn agent_activity_and_approval_gate_lifecycle() {
+    use recon_flight::{ApprovalStatus, NewAgentActivity, NewAgentApproval};
+
+    let dir = tempdir().unwrap();
+    let store = FlightStore::open(dir.path().join("flight.db")).unwrap();
+
+    let ap = store
+        .create_agent_approval(NewAgentApproval {
+            timeout_secs: 30,
+            actor_label: "claude-code".to_string(),
+            tool_name: "recon_send_request".to_string(),
+            request_name: "Enroll Student".to_string(),
+            method: "POST".to_string(),
+            env_name: "local".to_string(),
+            url: "http://127.0.0.1:8787/_sandbox/local/v1/enrollments".to_string(),
+            reason: "Mutation requires approval".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ap.status, ApprovalStatus::Pending);
+
+    let act = store
+        .record_agent_activity(NewAgentActivity {
+            actor_label: "claude-code".to_string(),
+            tool_name: "recon_send_request".to_string(),
+            request_name: "Enroll Student".to_string(),
+            method: "POST".to_string(),
+            env_name: "local".to_string(),
+            url: "http://127.0.0.1:8787/_sandbox/local/v1/enrollments".to_string(),
+            decision: "pending_approval".to_string(),
+            reason: Some("Waiting for operator".to_string()),
+            run_id: None,
+            approval_id: Some(ap.id.clone()),
+            airlock_redactions: 2,
+        })
+        .await
+        .unwrap();
+    assert!(act.seq >= 1);
+    assert_eq!(store.latest_activity_seq().await.unwrap(), act.seq);
+
+    let decided = store
+        .decide_agent_approval(&ap.id, true, "human", Some("Looks safe".to_string()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decided.status, ApprovalStatus::Approved);
+    assert_eq!(decided.decided_by.as_deref(), Some("human"));
+
+    // Double-decide does NOT overwrite already approved state.
+    let second = store
+        .decide_agent_approval(&ap.id, false, "human", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status, ApprovalStatus::Approved);
+
+    store.close().await.unwrap();
+}
