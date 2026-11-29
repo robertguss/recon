@@ -1,9 +1,15 @@
+use crate::cookies::CookieJar;
 use crate::error::{Result, WireError};
-use crate::tls::{build_tls_config, connect_tls};
+use crate::tls::{TlsClientIdentity, build_tls_config, build_tls_config_with_options, connect_tls};
 use crate::waterfall::{RedirectHop, TimingWaterfall, TlsCertInfo, WireResponse};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use flate2::read::{DeflateDecoder, GzDecoder};
-use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, HOST, LOCATION, USER_AGENT};
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, COOKIE, HOST, LOCATION, SET_COOKIE,
+    USER_AGENT,
+};
 use http::{HeaderName, HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
@@ -17,25 +23,53 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
 
-/// Client configuration controlling redirects and optional custom CA trust roots.
-#[derive(Debug, Clone)]
+/// Outbound HTTP/HTTPS proxy routing configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProxySettings {
+    /// Proxy URL for plain `http://` targets (e.g. `http://127.0.0.1:8888`).
+    #[serde(default)]
+    pub http_proxy: Option<String>,
+    /// Proxy URL for TLS `https://` targets via HTTP `CONNECT` tunneling.
+    #[serde(default)]
+    pub https_proxy: Option<String>,
+    /// Exact hosts, `.domain` suffixes, or `*` bypassing the proxy.
+    #[serde(default)]
+    pub no_proxy: Vec<String>,
+}
+
+/// Client configuration controlling redirects, TLS/mTLS, proxies, and cookies.
+#[derive(Debug, Clone, Default)]
 pub struct WireClientConfig {
-    /// Maximum HTTP 3xx hops followed per request.
+    /// Maximum HTTP 3xx hops followed per request (`0` falls back cleanly to default `10` if via helper; `Default` uses `10`).
     pub max_redirects: usize,
     /// Optional additional trusted CA certificates (for self-signed dev servers or tests).
     pub extra_root_cas: Vec<CertificateDer<'static>>,
+    /// Optional custom root CA bundle PEM file path.
+    pub ca_pem_path: Option<PathBuf>,
+    /// Optional mutual TLS client certificate + key identity.
+    pub client_identity: Option<TlsClientIdentity>,
+    /// Optional outbound HTTP / CONNECT proxy configuration.
+    pub proxy: Option<ProxySettings>,
+    /// Enable automatic RFC 6265 `Cookie` injection & `Set-Cookie` capture.
+    pub enable_cookies: bool,
+    /// Shared session cookie jar (created fresh if `None`).
+    pub cookie_jar: Option<CookieJar>,
 }
 
-impl Default for WireClientConfig {
-    fn default() -> Self {
+impl WireClientConfig {
+    /// Standard configuration with `max_redirects = 10` and stateless cookies (`enable_cookies = false`).
+    #[must_use]
+    pub fn standard() -> Self {
         Self {
             max_redirects: 10,
-            extra_root_cas: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -56,14 +90,56 @@ pub struct TwinRunResult {
 pub struct WireClient {
     config: WireClientConfig,
     tls_config: Arc<ClientConfig>,
+    cookie_jar: CookieJar,
 }
 
 impl WireClient {
+    /// Validates custom CA / mTLS PEM bundles and creates a configured wire client.
+    pub fn try_new(mut config: WireClientConfig) -> Result<Self> {
+        if config.max_redirects == 0 {
+            config.max_redirects = 10;
+        }
+        let tls_config = build_tls_config_with_options(
+            &config.extra_root_cas,
+            config.ca_pem_path.as_deref(),
+            config.client_identity.as_ref(),
+        )
+        .map_err(|message| WireError::Tls {
+            host: "<tls-config>".to_string(),
+            message,
+        })?;
+        let cookie_jar = config.cookie_jar.clone().unwrap_or_default();
+        Ok(Self {
+            config,
+            tls_config,
+            cookie_jar,
+        })
+    }
+
     /// Creates a new wire client trusting Mozilla roots plus `config.extra_root_cas`.
     #[must_use]
-    pub fn new(config: WireClientConfig) -> Self {
-        let tls_config = build_tls_config(&config.extra_root_cas);
-        Self { config, tls_config }
+    pub fn new(mut config: WireClientConfig) -> Self {
+        if config.max_redirects == 0 {
+            config.max_redirects = 10;
+        }
+        let cookie_jar = config.cookie_jar.clone().unwrap_or_default();
+        let tls_config = build_tls_config_with_options(
+            &config.extra_root_cas,
+            config.ca_pem_path.as_deref(),
+            config.client_identity.as_ref(),
+        )
+        .unwrap_or_else(|_| build_tls_config(&config.extra_root_cas));
+        Self {
+            config,
+            tls_config,
+            cookie_jar,
+        }
+    }
+
+    /// Returns the shared session cookie jar handle.
+    #[must_use]
+    pub fn cookie_jar(&self) -> &CookieJar {
+        &self.cookie_jar
     }
 
     /// Sends a firewall-cleared HTTP request and evaluates `assertions`.
@@ -116,7 +192,27 @@ impl WireClient {
             })?;
             let origin_before = origin_key(&current_url);
 
-            let single = self.send_single_hop(&req, &current_url).await?;
+            let jar_cookie = if self.config.enable_cookies
+                && !req
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case(COOKIE.as_str()))
+            {
+                self.cookie_jar.cookie_header_for(&current_url)
+            } else {
+                None
+            };
+
+            let single = self
+                .send_single_hop(&req, &current_url, jar_cookie.as_deref())
+                .await?;
+            if self.config.enable_cookies {
+                for hdr in &single.headers {
+                    if hdr.name.eq_ignore_ascii_case(SET_COOKIE.as_str()) {
+                        self.cookie_jar.ingest_set_cookie(&current_url, &hdr.value);
+                    }
+                }
+            }
             let status = single.status;
             let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
 
@@ -176,6 +272,7 @@ impl WireClient {
         &self,
         req: &recon_core::ResolvedRequest,
         url: &Url,
+        jar_cookie: Option<&str>,
     ) -> Result<WireResponse> {
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
@@ -196,40 +293,40 @@ impl WireClient {
                 message: "URL has unknown default port".to_string(),
             })?;
 
-        let dns_start = Instant::now();
-        let addr_str = format!("{host}:{port}");
-        let resolved_addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str)
-            .await
-            .map_err(|e| WireError::Dns {
-                host: host.to_string(),
-                message: e.to_string(),
-            })?
-            .collect();
-        if resolved_addrs.is_empty() {
-            return Err(WireError::Dns {
-                host: host.to_string(),
-                message: "lookup returned zero addresses".to_string(),
-            });
-        }
-        let dns_ms = elapsed_ms(dns_start);
-
-        let tcp_start = Instant::now();
-        let tcp = connect_any_addr(&resolved_addrs).await?;
-        let _ = tcp.set_nodelay(true);
-        let tcp_ms = elapsed_ms(tcp_start);
-
         let is_https = scheme == "https";
         let path_and_query = match url.query() {
             Some(q) => format!("{}?{q}", url.path()),
             None => url.path().to_string(),
         };
-
         let host_header = match url.port() {
             Some(p) => format!("{host}:{p}"),
             None => host.to_string(),
         };
 
+        let proxy_opt = select_proxy_for_url(self.config.proxy.as_ref(), url)?;
+        let used_proxy = proxy_opt.is_some();
+        let (dns_ms, tcp_ms, mut tcp, proxy_auth, proxied_http_uri) = if let Some(proxy) = proxy_opt
+        {
+            let (d_ms, t_ms, stream) = resolve_and_connect(&proxy.host, proxy.port).await?;
+            if is_https {
+                (d_ms, t_ms, stream, proxy.auth_header, None)
+            } else {
+                (d_ms, t_ms, stream, proxy.auth_header, Some(req.url.clone()))
+            }
+        } else {
+            let (d_ms, t_ms, stream) = resolve_and_connect(host, port).await?;
+            (d_ms, t_ms, stream, None, None)
+        };
+
         if is_https {
+            if used_proxy {
+                establish_connect_tunnel(
+                    &mut tcp,
+                    &format!("{host}:{port}"),
+                    proxy_auth.as_deref(),
+                )
+                .await?;
+            }
             let tls_start = Instant::now();
             let (tls_stream, tls_info) = connect_tls(tcp, host, Arc::clone(&self.tls_config))
                 .await
@@ -241,7 +338,8 @@ impl WireClient {
             let is_h2 = tls_info.alpn == "h2";
 
             if is_h2 {
-                let hyper_req = build_hyper_request(req, &req.url, &host_header, true)?;
+                let hyper_req =
+                    build_hyper_request(req, &req.url, &host_header, true, jar_cookie, None)?;
                 self.drive_h2(
                     tls_stream,
                     hyper_req,
@@ -254,7 +352,14 @@ impl WireClient {
                 )
                 .await
             } else {
-                let hyper_req = build_hyper_request(req, &path_and_query, &host_header, false)?;
+                let hyper_req = build_hyper_request(
+                    req,
+                    &path_and_query,
+                    &host_header,
+                    false,
+                    jar_cookie,
+                    None,
+                )?;
                 self.drive_h1(
                     tls_stream,
                     hyper_req,
@@ -268,7 +373,15 @@ impl WireClient {
                 .await
             }
         } else {
-            let hyper_req = build_hyper_request(req, &path_and_query, &host_header, false)?;
+            let target_uri = proxied_http_uri.as_deref().unwrap_or(&path_and_query);
+            let hyper_req = build_hyper_request(
+                req,
+                target_uri,
+                &host_header,
+                false,
+                jar_cookie,
+                proxy_auth.as_deref(),
+            )?;
             self.drive_h1(
                 tcp,
                 hyper_req,
@@ -369,6 +482,8 @@ fn build_hyper_request(
     uri: &str,
     host_header: &str,
     is_h2: bool,
+    jar_cookie: Option<&str>,
+    proxy_auth: Option<&str>,
 ) -> Result<Request<Full<Bytes>>> {
     let method = Method::from_bytes(req.method.as_str().as_bytes())
         .map_err(|e| WireError::Http(e.to_string()))?;
@@ -402,6 +517,25 @@ fn build_hyper_request(
             .map_err(|e| WireError::Http(e.to_string()))?;
         let value = HeaderValue::from_str(&h.value).map_err(|e| WireError::Http(e.to_string()))?;
         builder = builder.header(name, value);
+    }
+
+    if let Some(c_val) = jar_cookie
+        && !req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(COOKIE.as_str()))
+    {
+        let value = HeaderValue::from_str(c_val).map_err(|e| WireError::Http(e.to_string()))?;
+        builder = builder.header(COOKIE, value);
+    }
+    if let Some(pa) = proxy_auth
+        && !req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))
+    {
+        let value = HeaderValue::from_str(pa).map_err(|e| WireError::Http(e.to_string()))?;
+        builder = builder.header("Proxy-Authorization", value);
     }
 
     builder
@@ -532,6 +666,157 @@ fn origin_key(url: &Url) -> String {
 
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1_000.0
+}
+
+async fn resolve_and_connect(host: &str, port: u16) -> Result<(f64, f64, TcpStream)> {
+    let dns_start = Instant::now();
+    let addr_str = format!("{host}:{port}");
+    let resolved_addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str)
+        .await
+        .map_err(|e| WireError::Dns {
+            host: host.to_string(),
+            message: e.to_string(),
+        })?
+        .collect();
+    if resolved_addrs.is_empty() {
+        return Err(WireError::Dns {
+            host: host.to_string(),
+            message: "lookup returned zero addresses".to_string(),
+        });
+    }
+    let dns_ms = elapsed_ms(dns_start);
+
+    let tcp_start = Instant::now();
+    let tcp = connect_any_addr(&resolved_addrs).await?;
+    let _ = tcp.set_nodelay(true);
+    let tcp_ms = elapsed_ms(tcp_start);
+    Ok((dns_ms, tcp_ms, tcp))
+}
+
+struct SelectedProxy {
+    host: String,
+    port: u16,
+    auth_header: Option<String>,
+}
+
+fn select_proxy_for_url(
+    proxy_cfg: Option<&ProxySettings>,
+    target_url: &Url,
+) -> Result<Option<SelectedProxy>> {
+    let Some(cfg) = proxy_cfg else {
+        return Ok(None);
+    };
+    let target_host = target_url.host_str().unwrap_or("");
+    let target_port = target_url.port_or_known_default().unwrap_or(0);
+    if matches_no_proxy(target_host, target_port, &cfg.no_proxy) {
+        return Ok(None);
+    }
+
+    let raw = if target_url.scheme().eq_ignore_ascii_case("https") {
+        cfg.https_proxy
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cfg.http_proxy.as_deref().filter(|s| !s.trim().is_empty()))
+    } else {
+        cfg.http_proxy.as_deref().filter(|s| !s.trim().is_empty())
+    };
+
+    let Some(proxy_raw) = raw else {
+        return Ok(None);
+    };
+    let parsed = Url::parse(proxy_raw.trim()).map_err(|e| WireError::InvalidUrl {
+        url: proxy_raw.to_string(),
+        message: format!("invalid proxy URL: {e}"),
+    })?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| WireError::InvalidUrl {
+            url: proxy_raw.to_string(),
+            message: "proxy URL missing host".to_string(),
+        })?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(8080);
+    let auth_header = if !parsed.username().is_empty() || parsed.password().is_some() {
+        let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or(""));
+        Some(format!("Basic {}", STANDARD.encode(creds.as_bytes())))
+    } else {
+        None
+    };
+
+    Ok(Some(SelectedProxy {
+        host,
+        port,
+        auth_header,
+    }))
+}
+
+fn matches_no_proxy(host: &str, port: u16, no_proxy: &[String]) -> bool {
+    let h_low = host.to_ascii_lowercase();
+    let host_port = format!("{h_low}:{port}");
+    for rule in no_proxy {
+        let r = rule.trim().to_ascii_lowercase();
+        if r.is_empty() {
+            continue;
+        }
+        if r == "*" || r == h_low || r == host_port {
+            return true;
+        }
+        let bare = r.trim_start_matches('.');
+        if h_low == bare || h_low.ends_with(&format!(".{bare}")) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn establish_connect_tunnel(
+    tcp: &mut TcpStream,
+    authority: &str,
+    proxy_auth: Option<&str>,
+) -> Result<()> {
+    let mut req_str = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy_auth {
+        req_str.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req_str.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+    tcp.write_all(req_str.as_bytes())
+        .await
+        .map_err(|e| WireError::Http(format!("proxy CONNECT write failed: {e}")))?;
+    tcp.flush()
+        .await
+        .map_err(|e| WireError::Http(format!("proxy CONNECT flush failed: {e}")))?;
+
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while buf.len() < 16 * 1024 {
+        let n = tcp
+            .read(&mut byte)
+            .await
+            .map_err(|e| WireError::Http(format!("proxy CONNECT read failed: {e}")))?;
+        if n == 0 {
+            return Err(WireError::Http(
+                "proxy closed connection during CONNECT handshake".to_string(),
+            ));
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
+            break;
+        }
+    }
+
+    let head = String::from_utf8_lossy(&buf);
+    let status_line = head.lines().next().unwrap_or("");
+    let code_ok = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
+    if !code_ok {
+        return Err(WireError::Http(format!(
+            "proxy CONNECT rejected tunnel to {authority}: `{status_line}`"
+        )));
+    }
+    Ok(())
 }
 
 async fn connect_any_addr(addrs: &[SocketAddr]) -> Result<TcpStream> {

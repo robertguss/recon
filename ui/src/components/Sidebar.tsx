@@ -31,6 +31,7 @@ interface SidebarProps {
   activeRunId?: string;
   onSelectRun: (runId: string) => void;
   onOpenSearch: () => void;
+  widthPx?: number;
 }
 
 export function Sidebar({
@@ -46,14 +47,19 @@ export function Sidebar({
   activeRunId,
   onSelectRun,
   onOpenSearch,
+  widthPx,
 }: SidebarProps) {
   const grouped = groupRequests(requests);
   const [codeExpanded, setCodeExpanded] = useState(true);
 
   return (
     <aside
-      className="flex h-full w-64 shrink-0 flex-col border-r select-none"
-      style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
+      className="flex h-full shrink-0 flex-col border-r select-none"
+      style={{
+        width: widthPx ? `${widthPx}px` : '256px',
+        background: 'var(--bg-sidebar)',
+        borderColor: 'var(--border-subtle)',
+      }}
     >
       {/* Collections */}
       <div className="flex items-center justify-between px-3 py-2 border-b" style={{ borderColor: 'var(--border-subtle)' }}>

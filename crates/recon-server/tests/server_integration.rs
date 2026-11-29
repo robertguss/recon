@@ -1028,3 +1028,426 @@ message HelloReply { string message = 1; }
 
     running.task.abort();
 }
+
+#[tokio::test]
+async fn network_cookies_settings_and_hot_workspace_switch_work_end_to_end() {
+    let ws_a = tempfile::TempDir::new().unwrap();
+    let ws_b = tempfile::TempDir::new().unwrap();
+    let cfg_dir = tempfile::TempDir::new().unwrap();
+
+    std::fs::write(ws_a.path().join(".recon.toml"), "name = \"AlphaWS\"\n").unwrap();
+    std::fs::create_dir_all(ws_a.path().join("collections")).unwrap();
+    std::fs::write(
+        ws_a.path().join("collections/alpha.http"),
+        "### Alpha Ping\n# @name Alpha Ping\nGET https://example.invalid/alpha\n",
+    )
+    .unwrap();
+
+    std::fs::write(ws_b.path().join(".recon.toml"), "name = \"BetaWS\"\n").unwrap();
+    std::fs::create_dir_all(ws_b.path().join("collections")).unwrap();
+    std::fs::write(
+        ws_b.path().join("collections/beta.http"),
+        "### Beta Health\n# @name Beta Health\nGET https://example.invalid/beta\n",
+    )
+    .unwrap();
+
+    let pick_target = ws_a.path().to_path_buf();
+    let running = recon_server::start_server_with_options(
+        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0),
+        ws_a.path().to_path_buf(),
+        "phase8-test-salt",
+        recon_server::ServerOptions {
+            folder_picker: Some(std::sync::Arc::new(move || Some(pick_target.clone()))),
+            config_dir: Some(cfg_dir.path().to_path_buf()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let base = format!("http://{}", running.addr);
+    let client = recon_wire::WireClient::new(recon_wire::WireClientConfig::default());
+
+    let api_send = |method: recon_core::HttpMethod, url: String, body: Option<Value>| {
+        let mut headers = vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )];
+        if body.is_some() {
+            headers.push(recon_core::KeyValue::new(
+                "Content-Type",
+                "application/json",
+            ));
+        }
+        RequestSpec {
+            id: "api-call".to_string(),
+            name: "API Call".to_string(),
+            method,
+            url,
+            headers,
+            body: body
+                .map(|v| recon_core::BodySpec::Json(v.to_string()))
+                .unwrap_or(recon_core::BodySpec::None),
+            ..RequestSpec::default()
+        }
+    };
+
+    // 1. Workspace state exposes native_picker_available and recent workspaces list.
+    let (r_ws, t_ws) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Get,
+            format!("{base}/api/v1/workspace"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let ws_res = client
+        .send(recon_airlock::inspect_outbound(r_ws, t_ws).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ws_res.status, 200);
+    let ws_json: Value = serde_json::from_str(&ws_res.body_text).unwrap();
+    assert_eq!(ws_json["name"], "AlphaWS");
+    assert_eq!(ws_json["native_picker_available"], true);
+
+    // 2. Manual Cookie Jar CRUD + automatic Set-Cookie capture during /api/v1/send.
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/login"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "sid=srv42; Path=/; HttpOnly")
+                .set_body_json(json!({ "ok": true })),
+        )
+        .mount(&mock)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/me"))
+        .and(wiremock::matchers::header_regex(
+            "cookie",
+            r"(manual=yes.*sid=srv42|sid=srv42.*manual=yes)",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({ "authed": true })))
+        .mount(&mock)
+        .await;
+
+    // Seed manual cookie.
+    let (r_cset, t_cset) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/network/cookies"),
+            Some(json!({
+                "name": "manual",
+                "value": "yes",
+                "domain": "127.0.0.1",
+                "path": "/",
+                "secure": false,
+                "http_only": false
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let cset_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_cset, t_cset).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cset_res.status, 200);
+
+    // Trigger /api/v1/send to /login to capture sid=srv42.
+    let (r_login, t_login) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/send"),
+            Some(json!({
+                "request": {
+                    "id": "c-login",
+                    "name": "Login",
+                    "method": "GET",
+                    "url": format!("{}/login", mock.uri()),
+                    "headers": [],
+                    "query": [],
+                    "body": { "kind": "none" }
+                },
+                "allow_firewall_override": false
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let login_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_login, t_login).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_res.status, 200);
+
+    // Verify both manual and captured cookies are listed.
+    let (r_clist, t_clist) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Get,
+            format!("{base}/api/v1/network/cookies"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let clist_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_clist, t_clist).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    let clist_json: Value = serde_json::from_str(&clist_res.body_text).unwrap();
+    let cookies = clist_json["cookies"].as_array().unwrap();
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c["name"] == "sid" && c["value"] == "srv42")
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c["name"] == "manual" && c["value"] == "yes")
+    );
+
+    // Send to /me and confirm wiremock matched Cookie: sid=srv42; manual=yes.
+    let (r_me, t_me) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/send"),
+            Some(json!({
+                "request": {
+                    "id": "c-me",
+                    "name": "Me",
+                    "method": "GET",
+                    "url": format!("{}/me", mock.uri()),
+                    "headers": [],
+                    "query": [],
+                    "body": { "kind": "none" }
+                },
+                "allow_firewall_override": false
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let me_res = client
+        .send(recon_airlock::inspect_outbound(r_me, t_me).unwrap(), &[])
+        .await
+        .unwrap();
+    let me_json: Value = serde_json::from_str(&me_res.body_text).unwrap();
+    assert_eq!(me_json["run"]["status"], 200);
+
+    // Clear all cookies.
+    let (r_cdel, t_cdel) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Delete,
+            format!("{base}/api/v1/network/cookies"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let cdel_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_cdel, t_cdel).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cdel_res.status, 200);
+
+    // 3. Network Settings update, invalid PEM 400 check, and password redaction preservation.
+    let bad_pem_path = ws_a.path().join("bad.pem");
+    std::fs::write(&bad_pem_path, "not-valid-pem").unwrap();
+
+    let (r_nbad, t_nbad) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/network/settings"),
+            Some(json!({
+                "enable_cookies": true,
+                "proxy": {
+                    "http_proxy": "http://user:secretpass@127.0.0.1:8888",
+                    "https_proxy": null,
+                    "no_proxy": ["localhost"]
+                },
+                "ca_pem_path": bad_pem_path.display().to_string(),
+                "client_cert_pem_path": null,
+                "client_key_pem_path": null
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let nbad_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_nbad, t_nbad).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(nbad_res.status, 400);
+
+    let (r_nok, t_nok) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/network/settings"),
+            Some(json!({
+                "enable_cookies": false,
+                "proxy": {
+                    "http_proxy": "http://user:secretpass@127.0.0.1:8888",
+                    "https_proxy": null,
+                    "no_proxy": ["localhost", "127.0.0.1"]
+                },
+                "ca_pem_path": null,
+                "client_cert_pem_path": null,
+                "client_key_pem_path": null
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let nok_res = client
+        .send(recon_airlock::inspect_outbound(r_nok, t_nok).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(nok_res.status, 200);
+    let nok_json: Value = serde_json::from_str(&nok_res.body_text).unwrap();
+    assert_eq!(nok_json["settings"]["enable_cookies"], false);
+    assert_eq!(
+        nok_json["settings"]["proxy"]["http_proxy"],
+        "http://user:***@127.0.0.1:8888/"
+    );
+
+    // Re-saving with redacted placeholder must preserve the secret password in .recon/network.json.
+    let (r_nkeep, t_nkeep) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/network/settings"),
+            Some(json!({
+                "enable_cookies": false,
+                "proxy": {
+                    "http_proxy": "http://user:***@127.0.0.1:8888",
+                    "https_proxy": null,
+                    "no_proxy": ["localhost", "127.0.0.1", "*.internal"]
+                },
+                "ca_pem_path": null,
+                "client_cert_pem_path": null,
+                "client_key_pem_path": null
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let nkeep_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_nkeep, t_nkeep).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(nkeep_res.status, 200);
+    let persisted_net = std::fs::read_to_string(ws_a.path().join(".recon/network.json")).unwrap();
+    assert!(persisted_net.contains("secretpass"));
+
+    // 4. Hot-swap workspace via /api/v1/workspaces/switch + recent + native picker.
+    let (r_sw, t_sw) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/workspaces/switch"),
+            Some(json!({ "path": ws_b.path().display().to_string() })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let sw_res = client
+        .send(recon_airlock::inspect_outbound(r_sw, t_sw).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(sw_res.status, 200);
+    let sw_json: Value = serde_json::from_str(&sw_res.body_text).unwrap();
+    assert_eq!(sw_json["switched"], true);
+    assert_eq!(sw_json["name"], "BetaWS");
+
+    // Verify GET /api/v1/workspace now serves BetaWS.
+    let (r_ws2, t_ws2) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Get,
+            format!("{base}/api/v1/workspace"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let ws2_res = client
+        .send(recon_airlock::inspect_outbound(r_ws2, t_ws2).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ws2_res.status, 200);
+    let ws2_json: Value = serde_json::from_str(&ws2_res.body_text).unwrap();
+    assert_eq!(ws2_json["name"], "BetaWS");
+    assert_eq!(ws2_json["requests"][0]["name"], "Beta Health");
+
+    let (r_rec, t_rec) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Get,
+            format!("{base}/api/v1/workspaces/recent"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let rec_res = client
+        .send(recon_airlock::inspect_outbound(r_rec, t_rec).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(rec_res.status, 200);
+    let rec_json: Value = serde_json::from_str(&rec_res.body_text).unwrap();
+    let rec_list = rec_json["recent"].as_array().unwrap();
+    assert!(rec_list.len() >= 2);
+    assert_eq!(rec_list[0]["name"], "BetaWS");
+    assert_eq!(rec_json["native_picker_available"], true);
+
+    // Trigger /api/v1/workspaces/pick -> switches back to AlphaWS via configured picker callback.
+    let (r_pk, t_pk) = recon_core::template::resolve_request(
+        &api_send(
+            recon_core::HttpMethod::Post,
+            format!("{base}/api/v1/workspaces/pick"),
+            Some(json!({})),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let pk_res = client
+        .send(recon_airlock::inspect_outbound(r_pk, t_pk).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(pk_res.status, 200);
+    let pk_json: Value = serde_json::from_str(&pk_res.body_text).unwrap();
+    assert_eq!(pk_json["picked"], true);
+    assert_eq!(pk_json["switched"], true);
+    assert_eq!(pk_json["name"], "AlphaWS");
+
+    running.task.abort();
+}

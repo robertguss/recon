@@ -14,6 +14,13 @@ pub enum LiveEvent {
         /// Run summary row for immediate sidebar insertion.
         summary: Box<RunSummary>,
     },
+    /// Active workspace directory switched via UI picker/dropdown or native OS menu.
+    WorkspaceSwitched {
+        /// New workspace root directory.
+        root: String,
+        /// Workspace display title.
+        name: String,
+    },
     /// Heartbeat ping.
     Heartbeat {
         /// Current SQLite Flight Recorder sequence number.
@@ -31,7 +38,7 @@ pub async fn ws_handler(
 
 async fn handle_socket(mut socket: WebSocket, state: ServerState) {
     let mut rx = state.events_tx.subscribe();
-    let initial_seq = state.flight.latest_seq().await.unwrap_or(0);
+    let initial_seq = state.flight().latest_seq().await.unwrap_or(0);
     if let Ok(text) = serde_json::to_string(&LiveEvent::Heartbeat { seq: initial_seq }) {
         let _ = socket.send(Message::Text(text.into())).await;
     }

@@ -41,6 +41,10 @@ import type {
   TokenMeta,
   TwinApiResponse,
   VaultEntryMeta,
+  NetworkSettings,
+  NetworkSettingsResponse,
+  RecentWorkspacesResponse,
+  StoredCookie,
   VaultStatus,
   VaultStatusResponse,
   WorkspaceSnapshot,
@@ -471,9 +475,74 @@ export const reconApi = {
       method: 'POST',
       body: JSON.stringify(params),
     }),
+
+  networkSettings: (): Promise<NetworkSettingsResponse> =>
+    apiFetch('/api/v1/network/settings'),
+
+  saveNetworkSettings: (settings: NetworkSettings): Promise<NetworkSettingsResponse> =>
+    apiFetch('/api/v1/network/settings', {
+      method: 'POST',
+      body: JSON.stringify(settings),
+    }),
+
+  listCookies: (): Promise<{ cookies: StoredCookie[] }> =>
+    apiFetch('/api/v1/network/cookies'),
+
+  setCookie: (cookie: {
+    name: string;
+    value: string;
+    domain: string;
+    path?: string;
+    secure?: boolean;
+    http_only?: boolean;
+  }): Promise<{ cookies: StoredCookie[] }> =>
+    apiFetch('/api/v1/network/cookies', {
+      method: 'POST',
+      body: JSON.stringify(cookie),
+    }),
+
+  deleteCookies: (params?: {
+    domain: string;
+    path?: string;
+    name: string;
+  }): Promise<{ cookies: StoredCookie[] }> => {
+    const query = params
+      ? `?${new URLSearchParams({
+          domain: params.domain,
+          path: params.path ?? '/',
+          name: params.name,
+        }).toString()}`
+      : '';
+    return apiFetch(`/api/v1/network/cookies${query}`, { method: 'DELETE' });
+  },
+
+  recentWorkspaces: (): Promise<RecentWorkspacesResponse> =>
+    apiFetch('/api/v1/workspaces/recent'),
+
+  switchWorkspace: (
+    path: string
+  ): Promise<{ switched: boolean; root: string; name: string }> =>
+    apiFetch('/api/v1/workspaces/switch', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  pickWorkspace: (): Promise<{
+    picked: boolean;
+    switched: boolean;
+    root?: string;
+    name?: string;
+  }> =>
+    apiFetch('/api/v1/workspaces/pick', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
 };
 
-export function connectLiveEvents(onRun: (summary: RunSummary) => void): () => void {
+export function connectLiveEvents(
+  onRun: (summary: RunSummary) => void,
+  onWorkspaceSwitched?: (info: { root: string; name: string }) => void
+): () => void {
   let closed = false;
   let socket: WebSocket | null = null;
   let retryMs = 500;
@@ -491,9 +560,17 @@ export function connectLiveEvents(onRun: (summary: RunSummary) => void): () => v
         const msg = JSON.parse(String(evt.data)) as {
           type?: string;
           summary?: RunSummary;
+          root?: string;
+          name?: string;
         };
         if (msg.type === 'run_recorded' && msg.summary) {
           onRun(msg.summary);
+        } else if (
+          msg.type === 'workspace_switched' &&
+          typeof msg.root === 'string' &&
+          typeof msg.name === 'string'
+        ) {
+          onWorkspaceSwitched?.({ root: msg.root, name: msg.name });
         }
       } catch {
         // ignore non-JSON frame

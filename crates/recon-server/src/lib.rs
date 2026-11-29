@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod routes;
+pub mod workspaces;
 pub mod ws;
 
 use axum::Router;
@@ -15,40 +16,63 @@ use recon_flight::{FlightQuery, FlightStore};
 use recon_proto::WsSession;
 use recon_proxy::{RunningMockServer, RunningShadowProxy};
 use recon_scan::ScanReport;
-use recon_wire::{WireClient, WireClientConfig};
+use recon_wire::{CookieJar, WireClient, WireClientConfig};
 use rust_embed::Embed;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 pub use error::{Result, ServerError};
+pub use workspaces::{NetworkSettings, RecentWorkspace};
 pub use ws::LiveEvent;
+
+/// Optional native OS folder picker callback supplied by desktop hosts (e.g. Tauri + `rfd`).
+pub type FolderPickerFn = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Optional configuration injected by CLI or Tauri desktop wrappers at startup.
+#[derive(Clone, Default)]
+pub struct ServerOptions {
+    /// Native OS folder picker callback (`None` in headless/browser-only mode).
+    pub folder_picker: Option<FolderPickerFn>,
+    /// Override directory for `recent_workspaces.json` (defaults to `$RECON_CONFIG_DIR` / `~/.config/recon`).
+    pub config_dir: Option<PathBuf>,
+}
 
 /// Compiled UI assets embedded directly into the Rust binary.
 #[derive(Embed)]
 #[folder = "../../ui/dist"]
 pub struct UiAssets;
 
-/// Shared server state cloned cheaply across Axum request handlers.
+/// Active workspace slice swapped atomically when switching projects.
 #[derive(Clone)]
-pub struct ServerState {
+pub struct WorkspaceContext {
     /// Absolute workspace root.
     pub workspace_root: PathBuf,
     /// Shared Flight Recorder DB handle.
     pub flight: FlightStore,
-    /// Wire client.
-    pub wire: WireClient,
     /// `maskkeel`-compatible masking engine.
     pub mask_engine: MaskEngine,
     /// Loaded `mask.toml` rules.
     pub mask_config: MaskConfig,
+}
+
+/// Shared server state cloned cheaply across Axum request handlers.
+#[derive(Clone)]
+pub struct ServerState {
+    ctx: Arc<RwLock<WorkspaceContext>>,
+    wire: Arc<RwLock<WireClient>>,
+    cookie_jar: CookieJar,
+    network_settings: Arc<RwLock<NetworkSettings>>,
+    salt: String,
+    config_dir: PathBuf,
+    folder_picker: Option<FolderPickerFn>,
     /// Random per-launch CSRF token protecting mutating `/api/v1/*` calls.
     pub session_token: String,
-    /// Broadcast channel streaming live runs to WebSocket clients.
+    /// Broadcast channel streaming live runs and workspace switches to WebSocket clients.
     pub events_tx: broadcast::Sender<LiveEvent>,
     /// Cached repository route & DTO scan report.
     pub last_scan: Arc<RwLock<Option<ScanReport>>>,
@@ -70,25 +94,163 @@ impl ServerState {
     pub fn listen_addr(&self) -> SocketAddr {
         *self.listen_addr
     }
+
+    /// Snapshot of the currently active workspace context.
+    #[must_use]
+    pub fn context(&self) -> WorkspaceContext {
+        self.ctx
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Current workspace root directory.
+    #[must_use]
+    pub fn workspace_root(&self) -> PathBuf {
+        self.ctx
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workspace_root
+            .clone()
+    }
+
+    /// Current Flight Recorder handle.
+    #[must_use]
+    pub fn flight(&self) -> FlightStore {
+        self.ctx
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flight
+            .clone()
+    }
+
+    /// Current PII Airlock masking engine.
+    #[must_use]
+    pub fn mask_engine(&self) -> MaskEngine {
+        self.ctx
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mask_engine
+            .clone()
+    }
+
+    /// Current `mask.toml` configuration.
+    #[must_use]
+    pub fn mask_config(&self) -> MaskConfig {
+        self.ctx
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mask_config
+            .clone()
+    }
+
+    /// Current configured HTTP/TLS/Proxy/Cookie wire client.
+    #[must_use]
+    pub fn wire(&self) -> WireClient {
+        self.wire
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Session cookie jar shared with the active wire client.
+    #[must_use]
+    pub fn cookie_jar(&self) -> &CookieJar {
+        &self.cookie_jar
+    }
+
+    /// Current workspace network settings snapshot.
+    #[must_use]
+    pub fn network_settings(&self) -> NetworkSettings {
+        self.network_settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the active wire client + network settings atomically.
+    pub fn apply_network_settings(&self, settings: NetworkSettings, wire: WireClient) {
+        {
+            let mut w_guard = self.wire.write().unwrap_or_else(PoisonError::into_inner);
+            *w_guard = wire;
+        }
+        {
+            let mut s_guard = self
+                .network_settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *s_guard = settings;
+        }
+    }
+
+    /// True if a native OS folder picker callback is available (Tauri desktop shell).
+    #[must_use]
+    pub fn has_folder_picker(&self) -> bool {
+        self.folder_picker.is_some()
+    }
+
+    /// Runs the configured native folder picker synchronously (invoke inside `spawn_blocking`).
+    #[must_use]
+    pub fn pick_workspace_folder(&self) -> Option<PathBuf> {
+        self.folder_picker.as_ref().and_then(|f| f())
+    }
+
+    /// Returns persisted recently opened workspaces.
+    #[must_use]
+    pub fn recent_workspaces(&self) -> Vec<RecentWorkspace> {
+        workspaces::load_recent_workspaces(&self.config_dir)
+    }
+
+    /// Switches the running server live to another Recon workspace directory.
+    pub fn switch_workspace(&self, new_root: PathBuf) -> Result<Workspace> {
+        if !new_root.is_dir() {
+            return Err(ServerError::InvalidWorkspace {
+                path: new_root.display().to_string(),
+                message: "path does not exist or is not a directory".to_string(),
+            });
+        }
+        let canonical = std::fs::canonicalize(&new_root).unwrap_or(new_root);
+        let (ws, next_ctx, next_net, next_wire) =
+            open_workspace_runtime(&canonical, &self.salt, &self.cookie_jar)?;
+
+        {
+            let mut guard = self.ctx.write().unwrap_or_else(PoisonError::into_inner);
+            *guard = next_ctx;
+        }
+        {
+            let mut n_guard = self
+                .network_settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *n_guard = next_net;
+        }
+        {
+            let mut w_guard = self.wire.write().unwrap_or_else(PoisonError::into_inner);
+            *w_guard = next_wire;
+        }
+        {
+            let mut scan_guard = self
+                .last_scan
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *scan_guard = None;
+        }
+
+        let _ = workspaces::record_recent_workspace(&self.config_dir, &canonical, &ws.config.name);
+        let _ = self.events_tx.send(LiveEvent::WorkspaceSwitched {
+            root: canonical.display().to_string(),
+            name: ws.config.name.clone(),
+        });
+        Ok(ws)
+    }
 }
 
-/// Handle to a running `recon-server` instance.
-pub struct RunningServer {
-    /// Bound loopback socket address.
-    pub addr: SocketAddr,
-    /// Per-session CSRF token injected into `index.html`.
-    pub session_token: String,
-    /// Background server + WAL watcher task handle.
-    pub task: tokio::task::JoinHandle<()>,
-}
-
-/// Starts the localhost HTTP + WebSocket server on `bind_addr` (e.g. `127.0.0.1:0`).
-pub async fn start_server(
-    bind_addr: SocketAddr,
-    workspace_root: PathBuf,
+fn open_workspace_runtime(
+    workspace_root: &Path,
     salt: &str,
-) -> Result<RunningServer> {
-    let ws = Workspace::load(&workspace_root)?;
+    cookie_jar: &CookieJar,
+) -> Result<(Workspace, WorkspaceContext, NetworkSettings, WireClient)> {
+    let ws = Workspace::load(workspace_root)?;
     let flight = FlightStore::open(ws.flight_db_path())?;
     let mask_config = ws
         .config
@@ -103,6 +265,57 @@ pub async fn start_server(
         mask_config.email_domain.as_deref(),
         mask_config.date_shift_days.unwrap_or(30),
     );
+    let net_settings = workspaces::load_network_settings(workspace_root);
+    let wire = workspaces::build_wire_client(&net_settings, cookie_jar).unwrap_or_else(|_| {
+        WireClient::new(WireClientConfig {
+            max_redirects: 10,
+            enable_cookies: net_settings.enable_cookies,
+            cookie_jar: Some(cookie_jar.clone()),
+            ..WireClientConfig::default()
+        })
+    });
+    let ctx = WorkspaceContext {
+        workspace_root: workspace_root.to_path_buf(),
+        flight,
+        mask_engine,
+        mask_config,
+    };
+    Ok((ws, ctx, net_settings, wire))
+}
+
+/// Handle to a running `recon-server` instance.
+pub struct RunningServer {
+    /// Bound loopback socket address.
+    pub addr: SocketAddr,
+    /// Per-session CSRF token injected into `index.html`.
+    pub session_token: String,
+    /// Live shared server state handle (for programmatic workspace switching in desktop wrappers).
+    pub state: ServerState,
+    /// Background server + WAL watcher task handle.
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// Starts the localhost HTTP + WebSocket server on `bind_addr` with default options.
+pub async fn start_server(
+    bind_addr: SocketAddr,
+    workspace_root: PathBuf,
+    salt: &str,
+) -> Result<RunningServer> {
+    start_server_with_options(bind_addr, workspace_root, salt, ServerOptions::default()).await
+}
+
+/// Starts the localhost HTTP + WebSocket server with custom desktop/config options.
+pub async fn start_server_with_options(
+    bind_addr: SocketAddr,
+    workspace_root: PathBuf,
+    salt: &str,
+    options: ServerOptions,
+) -> Result<RunningServer> {
+    let canonical_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+    let cookie_jar = CookieJar::new();
+    let (ws, ctx, net_settings, wire) = open_workspace_runtime(&canonical_root, salt, &cookie_jar)?;
+    let config_dir = workspaces::resolve_config_dir(options.config_dir);
+    let _ = workspaces::record_recent_workspace(&config_dir, &canonical_root, &ws.config.name);
 
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -118,12 +331,15 @@ pub async fn start_server(
     let session_token = Uuid::new_v4().simple().to_string();
     let (events_tx, _) = broadcast::channel::<LiveEvent>(128);
 
+    let initial_seq = ctx.flight.latest_seq().await.unwrap_or(0);
     let state = ServerState {
-        workspace_root,
-        flight: flight.clone(),
-        wire: WireClient::new(WireClientConfig::default()),
-        mask_engine,
-        mask_config,
+        ctx: Arc::new(RwLock::new(ctx)),
+        wire: Arc::new(RwLock::new(wire)),
+        cookie_jar,
+        network_settings: Arc::new(RwLock::new(net_settings)),
+        salt: salt.to_string(),
+        config_dir,
+        folder_picker: options.folder_picker,
         session_token: session_token.clone(),
         events_tx: events_tx.clone(),
         last_scan: Arc::new(RwLock::new(None)),
@@ -135,18 +351,25 @@ pub async fn start_server(
     };
 
     // Lightweight cross-process WAL tailer so external `recon mcp` / `recon send` calls
-    // stream live into any connected WebSocket UI automatically.
-    let mut last_seq = flight.latest_seq().await.unwrap_or(0);
-    let watcher_flight = flight.clone();
-    let watcher_tx = events_tx.clone();
+    // stream live into any connected WebSocket UI automatically across workspace switches.
+    let mut active_root = canonical_root;
+    let mut last_seq = initial_seq;
+    let watcher_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(350));
         loop {
             interval.tick().await;
-            if let Ok(cur_seq) = watcher_flight.latest_seq().await
+            let ctx_snap = watcher_state.context();
+            if ctx_snap.workspace_root != active_root {
+                active_root = ctx_snap.workspace_root;
+                last_seq = ctx_snap.flight.latest_seq().await.unwrap_or(0);
+                continue;
+            }
+            if let Ok(cur_seq) = ctx_snap.flight.latest_seq().await
                 && cur_seq > last_seq
             {
-                if let Ok(recent) = watcher_flight
+                if let Ok(recent) = ctx_snap
+                    .flight
                     .list_runs(FlightQuery {
                         limit: 10,
                         ..FlightQuery::default()
@@ -155,7 +378,7 @@ pub async fn start_server(
                 {
                     for s in recent.into_iter().rev() {
                         if s.seq > last_seq {
-                            let _ = watcher_tx.send(LiveEvent::RunRecorded {
+                            let _ = watcher_state.events_tx.send(LiveEvent::RunRecorded {
                                 summary: Box::new(s),
                             });
                         }
@@ -166,7 +389,7 @@ pub async fn start_server(
         }
     });
 
-    let router = build_router(state);
+    let router = build_router(state.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -174,6 +397,7 @@ pub async fn start_server(
     Ok(RunningServer {
         addr: actual_addr,
         session_token,
+        state,
         task,
     })
 }
@@ -296,6 +520,28 @@ pub fn build_router(state: ServerState) -> Router {
         .route(
             "/api/v1/auth/sign/preview",
             post(routes::sign_preview_handler),
+        )
+        .route(
+            "/api/v1/network/settings",
+            get(routes::get_network_settings_handler).post(routes::save_network_settings_handler),
+        )
+        .route(
+            "/api/v1/network/cookies",
+            get(routes::list_cookies_handler)
+                .post(routes::set_cookie_handler)
+                .delete(routes::delete_cookies_handler),
+        )
+        .route(
+            "/api/v1/workspaces/recent",
+            get(routes::list_recent_workspaces_handler),
+        )
+        .route(
+            "/api/v1/workspaces/switch",
+            post(routes::switch_workspace_handler),
+        )
+        .route(
+            "/api/v1/workspaces/pick",
+            post(routes::pick_workspace_handler),
         )
         .route(
             "/_sandbox/oauth/authorize",

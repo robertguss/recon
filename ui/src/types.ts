@@ -270,6 +270,7 @@ export interface WorkspaceSnapshot {
   volatile_ignores: VolatileIgnoreRule[];
   airlock_salt_fingerprint: string;
   sandbox_base_url: string;
+  native_picker_available?: boolean;
 }
 
 export interface SourceLocation {
@@ -847,4 +848,55 @@ export interface OpenApiValidationReport {
   matched_method?: string | null;
   matched_status?: string | null;
   violations: OpenApiViolation[];
+}
+
+export interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  http_only: boolean;
+  expires_at_unix?: number | null;
+  host_only: boolean;
+}
+
+export interface ProxySettings {
+  http_proxy?: string | null;
+  https_proxy?: string | null;
+  no_proxy: string[];
+}
+
+export interface NetworkSettings {
+  enable_cookies: boolean;
+  proxy: ProxySettings;
+  ca_pem_path?: string | null;
+  client_cert_pem_path?: string | null;
+  client_key_pem_path?: string | null;
+}
+
+export interface NetworkSettingsResponse {
+  settings: NetworkSettings;
+  cookies_count: number;
+  mtls_configured: boolean;
+  custom_ca_configured: boolean;
+}
+
+export interface RecentWorkspace {
+  path: string;
+  name: string;
+  last_opened_utc: string;
+}
+
+export interface RecentWorkspacesResponse {
+  current_root: string;
+  current_name: string;
+  native_picker_available: boolean;
+  recent: RecentWorkspace[];
+}
+
+export interface WorkbenchTab {
+  tabId: string;
+  request: RequestSpec;
+  dirty: boolean;
 }

@@ -33,6 +33,15 @@ pub enum ServerError {
     /// Wire transport error.
     #[error("wire error: {0}")]
     Wire(#[from] recon_wire::WireError),
+
+    /// Invalid or inaccessible workspace directory.
+    #[error("invalid workspace directory `{path}`: {message}")]
+    InvalidWorkspace {
+        /// Directory path.
+        path: String,
+        /// Explanation.
+        message: String,
+    },
 }
 
 /// API error envelope convertible into an Axum HTTP response.

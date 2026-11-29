@@ -1,6 +1,10 @@
 use crate::error::ApiError;
+use crate::workspaces::{
+    NetworkSettings, build_wire_client, preserve_redacted_proxy_password,
+    redact_network_settings_for_view, save_network_settings,
+};
 use crate::ws::LiveEvent;
-use crate::{ServerState, UiAssets};
+use crate::{ServerError, ServerState, UiAssets};
 use axum::Json;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -49,7 +53,7 @@ use recon_scan::{
     ScanReport, SourceLocation, paths_match, scan_repository, sync_scan_to_workspace,
 };
 use recon_script::{PostScriptResponse, run_post_script, run_pre_script};
-use recon_wire::{WireClient, WireClientConfig};
+use recon_wire::{ProxySettings, StoredCookie};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -70,8 +74,8 @@ fn check_token(headers: &HeaderMap, state: &ServerState) -> std::result::Result<
 }
 
 fn load_workspace(state: &ServerState) -> std::result::Result<Workspace, ApiError> {
-    let mut ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let root = state.workspace_root();
+    let mut ws = Workspace::load(&root).map_err(|e| ApiError::Internal(e.to_string()))?;
     let active_prefix = format!("http://{}/_sandbox/", state.listen_addr());
     for env in ws.environments.values_mut() {
         for var in env.variables.values_mut() {
@@ -131,8 +135,9 @@ fn render_asset(path: &str, bytes: &[u8], token: &str) -> Response {
 }
 
 pub async fn get_workspace(State(state): State<ServerState>) -> ApiResult<Value> {
+    let ctx = state.context();
     let ws = load_workspace(&state)?;
-    let runs = state
+    let runs = ctx
         .flight
         .list_runs(FlightQuery {
             limit: 60,
@@ -140,7 +145,7 @@ pub async fn get_workspace(State(state): State<ServerState>) -> ApiResult<Value>
         })
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let ignores = state
+    let ignores = ctx
         .flight
         .list_volatile_ignores(None)
         .await
@@ -189,8 +194,9 @@ pub async fn get_workspace(State(state): State<ServerState>) -> ApiResult<Value>
         "requests": ws.requests,
         "runs": runs,
         "volatile_ignores": ignores,
-        "airlock_salt_fingerprint": state.mask_engine.salt_fingerprint(),
+        "airlock_salt_fingerprint": ctx.mask_engine.salt_fingerprint(),
         "sandbox_base_url": format!("http://{}/_sandbox", state.listen_addr()),
+        "native_picker_available": state.has_folder_picker(),
     })))
 }
 
@@ -230,7 +236,7 @@ pub async fn save_request(
         format!("{dir}/{file}.http")
     });
     req.source_file = Some(rel_file.clone());
-    let abs = state.workspace_root.join(&rel_file);
+    let abs = state.workspace_root().join(&rel_file);
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ApiError::Internal(e.to_string()))?;
     }
@@ -273,7 +279,7 @@ pub async fn delete_request(
         .into_iter()
         .filter(|r| r.source_file.as_deref() == Some(rel.as_str()) && r.id != id)
         .collect();
-    let abs = state.workspace_root.join(&rel);
+    let abs = state.workspace_root().join(&rel);
     if remaining.is_empty() {
         let _ = std::fs::remove_file(&abs);
     } else {
@@ -304,7 +310,7 @@ pub async fn save_environment(
     if safe_name.is_empty() {
         return Err(ApiError::BadRequest("invalid environment name".to_string()));
     }
-    let env_dir = state.workspace_root.join(&ws.config.environments_dir);
+    let env_dir = state.workspace_root().join(&ws.config.environments_dir);
     std::fs::create_dir_all(&env_dir).map_err(|e| ApiError::Internal(e.to_string()))?;
     let content = toml::to_string_pretty(&payload.variables)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -361,12 +367,14 @@ pub async fn send_request(
         script_logs.extend(pre_res.logs);
     }
 
+    let ctx = state.context();
+    let wire = state.wire();
     let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
     let (resolved, taints) = Box::pin(prepare_request(
-        &state.workspace_root,
+        &ctx.workspace_root,
         &effective_req,
         env,
-        &state.wire,
+        &wire,
         overrides_opt,
     ))
     .await
@@ -385,8 +393,7 @@ pub async fn send_request(
         Err(other) => return Err(ApiError::BadRequest(other.to_string())),
     };
 
-    let mut wire_resp = state
-        .wire
+    let mut wire_resp = wire
         .send(cleared, &effective_req.assertions)
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -423,8 +430,8 @@ pub async fn send_request(
     let airlocked = scrub_response_for_ai(
         &wire_resp.headers,
         &wire_resp.body_text,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         &taints,
         &payload.request.name,
         None,
@@ -444,7 +451,7 @@ pub async fn send_request(
         .map(|b| scrub_text_secrets(b, &taints).0)
         .unwrap_or_default();
 
-    let recorded = state
+    let recorded = ctx
         .flight
         .record_run(NewRunRecord {
             actor: ActorKind::Human,
@@ -473,14 +480,14 @@ pub async fn send_request(
     broadcast_run(&state, &recorded);
 
     // Compute quick diff vs baseline or previous run + JWT detections
-    let prev = match state
+    let prev = match ctx
         .flight
         .baseline_for_request(&recorded.request_id)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
     {
         Some(base) if base.id != recorded.id => Some(base),
-        _ => state
+        _ => ctx
             .flight
             .latest_for_request(&recorded.request_id, Some(&recorded.id))
             .await
@@ -489,7 +496,7 @@ pub async fn send_request(
 
     let diff_vs_prev = if let Some(prev_run) = prev {
         let mut ignores = ws.config.volatile_paths.clone();
-        for rule in state
+        for rule in ctx
             .flight
             .list_volatile_ignores(Some(&recorded.request_id))
             .await
@@ -540,20 +547,22 @@ pub async fn twin_run(
         .environment(Some(&payload.env_b))
         .ok_or_else(|| ApiError::BadRequest(format!("unknown environment `{}`", payload.env_b)))?;
 
+    let ctx = state.context();
+    let wire = state.wire();
     let (ra, ta) = Box::pin(prepare_request(
-        &state.workspace_root,
+        &ctx.workspace_root,
         &payload.request,
         Some(ea),
-        &state.wire,
+        &wire,
         None,
     ))
     .await
     .map_err(map_auth_err)?;
     let (rb, tb) = Box::pin(prepare_request(
-        &state.workspace_root,
+        &ctx.workspace_root,
         &payload.request,
         Some(eb),
-        &state.wire,
+        &wire,
         None,
     ))
     .await
@@ -569,7 +578,7 @@ pub async fn twin_run(
     })?;
 
     let mut ignores = ws.config.volatile_paths.clone();
-    for rule in state
+    for rule in ctx
         .flight
         .list_volatile_ignores(Some(&payload.request.id))
         .await
@@ -578,13 +587,9 @@ pub async fn twin_run(
         ignores.push(rule.pattern);
     }
 
-    let twin = Box::pin(
-        state
-            .wire
-            .twin_run(ca, cb, &payload.request.assertions, &ignores),
-    )
-    .await
-    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let twin = Box::pin(wire.twin_run(ca, cb, &payload.request.assertions, &ignores))
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     Ok(Json(json!({
         "env_a": payload.env_a,
@@ -608,7 +613,7 @@ pub async fn list_runs(
     Query(q): Query<RunsFilter>,
 ) -> ApiResult<Vec<RunSummary>> {
     let rows = state
-        .flight
+        .flight()
         .list_runs(FlightQuery {
             status_min: q.status_min,
             request_id: q.request_id,
@@ -624,7 +629,8 @@ pub async fn get_run(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
-    let rec = state
+    let ctx = state.context();
+    let rec = ctx
         .flight
         .get_run(&id)
         .await
@@ -633,8 +639,8 @@ pub async fn get_run(
     let airlock = scrub_response_for_ai(
         &rec.res_headers,
         &rec.res_body,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         &[],
         &rec.request_name,
         None,
@@ -651,7 +657,8 @@ pub async fn get_run_airlock(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
-    let rec = state
+    let ctx = state.context();
+    let rec = ctx
         .flight
         .get_run(&id)
         .await
@@ -660,8 +667,8 @@ pub async fn get_run_airlock(
     let airlock = scrub_response_for_ai(
         &rec.res_headers,
         &rec.res_body,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         &[],
         &rec.request_name,
         None,
@@ -682,7 +689,7 @@ pub async fn set_baseline(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let ok = state
-        .flight
+        .flight()
         .set_baseline(&id, body.is_baseline)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -706,7 +713,7 @@ pub async fn search_runs(
     Query(q): Query<SearchQuery>,
 ) -> ApiResult<Vec<RunSummary>> {
     let hits = state
-        .flight
+        .flight()
         .search_runs(&q.q, q.limit.unwrap_or(50))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -726,22 +733,20 @@ pub async fn diff_runs(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let ws = load_workspace(&state)?;
-    let left = state
-        .flight
+    let flight = state.flight();
+    let left = flight
         .get_run(&body.left_run_id)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("run `{}` not found", body.left_run_id)))?;
-    let right = state
-        .flight
+    let right = flight
         .get_run(&body.right_run_id)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("run `{}` not found", body.right_run_id)))?;
 
     let mut ignores = ws.config.volatile_paths;
-    for r in state
-        .flight
+    for r in flight
         .list_volatile_ignores(Some(&left.request_id))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -764,7 +769,7 @@ pub async fn list_volatile_ignores(
     Query(q): Query<VolatileIgnoreQuery>,
 ) -> ApiResult<Value> {
     let rules = state
-        .flight
+        .flight()
         .list_volatile_ignores(q.request_id.as_deref())
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -785,7 +790,7 @@ pub async fn add_volatile_ignore(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let rule = state
-        .flight
+        .flight()
         .add_volatile_ignore(body.request_id.as_deref(), &body.pattern)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -799,7 +804,7 @@ pub async fn delete_volatile_ignore(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let deleted = state
-        .flight
+        .flight()
         .remove_volatile_ignore(id)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -840,7 +845,7 @@ pub async fn import_collection(
                     r.id = format!("{}-import-{idx}", bundle.detected_format);
                 }
             }
-            let abs = state.workspace_root.join(&rel);
+            let abs = state.workspace_root().join(&rel);
             if let Some(p) = abs.parent() {
                 std::fs::create_dir_all(p).map_err(|e| ApiError::Internal(e.to_string()))?;
             }
@@ -848,7 +853,7 @@ pub async fn import_collection(
                 .map_err(|e| ApiError::Internal(e.to_string()))?;
         }
         if !bundle.environments.is_empty() {
-            let env_dir = state.workspace_root.join(&ws.config.environments_dir);
+            let env_dir = state.workspace_root().join(&ws.config.environments_dir);
             std::fs::create_dir_all(&env_dir).map_err(|e| ApiError::Internal(e.to_string()))?;
             for env in &bundle.environments {
                 let toml_text = toml::to_string_pretty(&env.variables)
@@ -948,11 +953,12 @@ pub async fn airlock_preview_handler(
     Json(payload): Json<AirlockPreviewBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
     let out = scrub_response_for_ai(
         &payload.headers,
         &payload.body,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         &[],
         &payload.table_hint,
         None,
@@ -961,14 +967,15 @@ pub async fn airlock_preview_handler(
 }
 
 pub async fn verify_ledger(State(state): State<ServerState>) -> ApiResult<Value> {
-    let verification = state
+    let ctx = state.context();
+    let verification = ctx
         .flight
         .verify_ledger()
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({
         "ledger": verification,
-        "salt_fingerprint": state.mask_engine.salt_fingerprint(),
+        "salt_fingerprint": ctx.mask_engine.salt_fingerprint(),
     })))
 }
 
@@ -986,7 +993,8 @@ pub async fn scan_codebase_handler(
     Json(payload): Json<ScanBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let target = resolve_scan_root(&state.workspace_root, payload.path.as_deref());
+    let root = state.workspace_root();
+    let target = resolve_scan_root(&root, payload.path.as_deref());
     let report = tokio::task::spawn_blocking(move || scan_repository(&target))
         .await
         .map_err(|e| ApiError::Internal(format!("scan join error: {e}")))?
@@ -1045,6 +1053,7 @@ pub async fn export_openapi_handler(
     Json(payload): Json<ExportOpenApiBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
     let ws = load_workspace(&state)?;
     let runs = load_recent_full_runs(&state, 80).await?;
     let spec = export_openapi_31(
@@ -1052,8 +1061,8 @@ pub async fn export_openapi_handler(
         &runs,
         payload.title.as_deref(),
         payload.version.as_deref(),
-        Some(&state.mask_engine),
-        Some(&state.mask_config),
+        Some(&ctx.mask_engine),
+        Some(&ctx.mask_config),
     );
     let yaml = serialize_openapi_yaml(&spec).map_err(|e| ApiError::Internal(e.to_string()))?;
     let endpoints_count = spec["paths"]
@@ -1088,7 +1097,7 @@ pub async fn check_openapi_handler(
     let spec = parse_openapi_doc(&payload.spec_yaml)
         .map_err(|e| ApiError::BadRequest(format!("invalid OpenAPI spec: {e}")))?;
     let rec = state
-        .flight
+        .flight()
         .get_run(&payload.run_id)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -1117,7 +1126,7 @@ pub async fn infer_contract_handler(
     check_token(&headers, &state)?;
     let (raw_json, inferred_name, route_hint) = if let Some(run_id) = &payload.run_id {
         let rec = state
-            .flight
+            .flight()
             .get_run(run_id)
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -1173,7 +1182,7 @@ pub async fn check_contract_handler(
     let doc = parse_odcs_yaml(&payload.yaml).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let raw_json = if let Some(run_id) = &payload.run_id {
         let rec = state
-            .flight
+            .flight()
             .get_run(run_id)
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -1204,7 +1213,8 @@ pub async fn export_capsule_handler(
     Json(payload): Json<ExportCapsuleBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let rec = state
+    let ctx = state.context();
+    let rec = ctx
         .flight
         .get_run(&payload.run_id)
         .await
@@ -1239,8 +1249,8 @@ pub async fn export_capsule_handler(
         &ws.config.name,
         handler_loc,
         matching_drifts,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let verification = verify_capsule(&capsule);
@@ -1282,8 +1292,9 @@ pub async fn reproduce_capsule_handler(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let ws = load_workspace(&state)?;
+    let wire = state.wire();
     let replay = replay_capsule(
-        &state.wire,
+        &wire,
         &payload.capsule,
         payload.base_url.as_deref(),
         &ws.config.volatile_paths,
@@ -1294,12 +1305,12 @@ pub async fn reproduce_capsule_handler(
 }
 
 pub async fn list_flows_handler(State(state): State<ServerState>) -> ApiResult<Value> {
-    let discovered =
-        discover_flows(&state.workspace_root).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let ws_root = state.workspace_root();
+    let discovered = discover_flows(&ws_root).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let mut summaries = Vec::with_capacity(discovered.len());
     for (abs_path, spec) in discovered {
         let rel = abs_path
-            .strip_prefix(&state.workspace_root)
+            .strip_prefix(&ws_root)
             .unwrap_or(&abs_path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -1328,6 +1339,8 @@ pub async fn run_flow_handler(
     Json(payload): Json<RunFlowBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
+    let wire = state.wire();
     let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
 
@@ -1335,11 +1348,11 @@ pub async fn run_flow_handler(
     let spec = if candidate.is_absolute() && candidate.is_file() {
         load_flow(&candidate).map_err(|e| ApiError::BadRequest(e.to_string()))?
     } else {
-        let rel = state.workspace_root.join(&candidate);
+        let rel = ctx.workspace_root.join(&candidate);
         if rel.is_file() {
             load_flow(&rel).map_err(|e| ApiError::BadRequest(e.to_string()))?
         } else {
-            discover_flows(&state.workspace_root)
+            discover_flows(&ctx.workspace_root)
                 .map_err(|e| ApiError::BadRequest(e.to_string()))?
                 .into_iter()
                 .find(|(p, s)| {
@@ -1360,10 +1373,10 @@ pub async fn run_flow_handler(
         &ws,
         &env_name,
         ActorKind::Human,
-        &state.wire,
-        Some(&state.flight),
-        &state.mask_engine,
-        &state.mask_config,
+        &wire,
+        Some(&ctx.flight),
+        &ctx.mask_engine,
+        &ctx.mask_config,
         None,
     ))
     .await
@@ -1388,17 +1401,11 @@ pub async fn run_load_handler(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let ws = load_workspace(&state)?;
+    let wire = state.wire();
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
-    match Box::pin(run_load_test(
-        &payload.request,
-        env,
-        &payload.config,
-        &state.wire,
-    ))
-    .await
-    {
+    match Box::pin(run_load_test(&payload.request, env, &payload.config, &wire)).await {
         Ok(report) => Ok(Json(json!({ "report": report }))),
         Err(recon_lab::LabError::Firewall(AirlockError::FirewallBlocked {
             violations, ..
@@ -1422,6 +1429,8 @@ pub async fn run_paginate_handler(
     Json(payload): Json<RunPaginateBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
+    let wire = state.wire();
     let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
@@ -1430,9 +1439,9 @@ pub async fn run_paginate_handler(
         &payload.request,
         env,
         &payload.config,
-        &state.wire,
-        &state.mask_engine,
-        &state.mask_config,
+        &wire,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         None,
     ))
     .await
@@ -1492,11 +1501,12 @@ pub async fn mock_start_handler(
         }
     }
 
+    let ctx = state.context();
     let pack = build_mock_pack_from_flight(
-        &state.flight,
+        &ctx.flight,
         &ws.config.name,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         payload.airlock,
     )
     .await
@@ -1554,11 +1564,12 @@ pub async fn mock_export_handler(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let ws = load_workspace(&state)?;
+    let ctx = state.context();
     let pack = build_mock_pack_from_flight(
-        &state.flight,
+        &ctx.flight,
         &ws.config.name,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
         payload.airlock,
     )
     .await
@@ -1727,17 +1738,18 @@ pub async fn sse_stream_handler(
     Json(payload): Json<SseStreamBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
     let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
     match Box::pin(stream_sse(
-        Some(&state.workspace_root),
+        Some(&ctx.workspace_root),
         &payload.request,
         env,
         &payload.config,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
     ))
     .await
     {
@@ -1785,13 +1797,14 @@ pub async fn ws_connect_handler(
         ..RequestSpec::default()
     };
 
+    let ctx = state.context();
     let session = match Box::pin(connect_ws_session(
-        Some(&state.workspace_root),
+        Some(&ctx.workspace_root),
         &req_spec,
         env,
         payload.airlock,
-        state.mask_engine.clone(),
-        state.mask_config.clone(),
+        ctx.mask_engine,
+        ctx.mask_config,
     ))
     .await
     {
@@ -1886,17 +1899,19 @@ pub async fn graphql_run_handler(
     Json(payload): Json<GraphQlRunBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
+    let wire = state.wire();
     let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
     match Box::pin(execute_graphql(
-        Some(&state.workspace_root),
+        Some(&ctx.workspace_root),
         &payload.request,
         env,
-        &state.wire,
-        &state.mask_engine,
-        &state.mask_config,
+        &wire,
+        &ctx.mask_engine,
+        &ctx.mask_config,
     ))
     .await
     {
@@ -1925,17 +1940,19 @@ pub async fn graphql_introspect_handler(
     Json(payload): Json<GraphQlIntrospectBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ws_root = state.workspace_root();
+    let wire = state.wire();
     let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
     match Box::pin(introspect_graphql(
-        Some(&state.workspace_root),
+        Some(&ws_root),
         &payload.url,
         &payload.headers,
         &payload.auth,
         env,
-        &state.wire,
+        &wire,
     ))
     .await
     {
@@ -1960,15 +1977,16 @@ pub async fn grpc_inspect_handler(
     Json(payload): Json<GrpcInspectBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ws_root = state.workspace_root();
     let proto_files: Vec<PathBuf> = payload
         .proto_files
         .into_iter()
-        .map(|p| resolve_proto_path(&state.workspace_root, &p))
+        .map(|p| resolve_proto_path(&ws_root, &p))
         .collect();
     let include_dirs: Vec<PathBuf> = payload
         .include_dirs
         .into_iter()
-        .map(|p| resolve_proto_path(&state.workspace_root, &p))
+        .map(|p| resolve_proto_path(&ws_root, &p))
         .collect();
     let schema = inspect_proto_files(&proto_files, &include_dirs)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -1988,6 +2006,7 @@ pub async fn grpc_call_handler(
     Json(mut payload): Json<GrpcCallBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let ctx = state.context();
     let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
@@ -1996,21 +2015,21 @@ pub async fn grpc_call_handler(
         .call
         .proto_files
         .into_iter()
-        .map(|p| resolve_proto_path(&state.workspace_root, &p.to_string_lossy()))
+        .map(|p| resolve_proto_path(&ctx.workspace_root, &p.to_string_lossy()))
         .collect();
     payload.call.include_dirs = payload
         .call
         .include_dirs
         .into_iter()
-        .map(|p| resolve_proto_path(&state.workspace_root, &p.to_string_lossy()))
+        .map(|p| resolve_proto_path(&ctx.workspace_root, &p.to_string_lossy()))
         .collect();
 
     match Box::pin(invoke_grpc(
-        Some(&state.workspace_root),
+        Some(&ctx.workspace_root),
         &payload.call,
         env,
-        &state.mask_engine,
-        &state.mask_config,
+        &ctx.mask_engine,
+        &ctx.mask_config,
     ))
     .await
     {
@@ -2174,7 +2193,7 @@ async fn get_or_scan_repo(state: &ServerState) -> std::result::Result<ScanReport
     if let Some(existing) = read_cached_scan(state) {
         return Ok(existing);
     }
-    let root = state.workspace_root.clone();
+    let root = state.workspace_root();
     let report = tokio::task::spawn_blocking(move || scan_repository(&root))
         .await
         .map_err(|e| ApiError::Internal(format!("scan join error: {e}")))?
@@ -2187,8 +2206,8 @@ async fn load_recent_full_runs(
     state: &ServerState,
     limit: usize,
 ) -> std::result::Result<Vec<RunRecord>, ApiError> {
-    let summaries = state
-        .flight
+    let flight = state.flight();
+    let summaries = flight
         .list_runs(FlightQuery {
             limit,
             ..FlightQuery::default()
@@ -2197,7 +2216,7 @@ async fn load_recent_full_runs(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     let mut runs = Vec::with_capacity(summaries.len());
     for s in summaries {
-        if let Ok(Some(rec)) = state.flight.get_run(&s.id).await {
+        if let Ok(Some(rec)) = flight.get_run(&s.id).await {
             runs.push(rec);
         }
     }
@@ -2318,10 +2337,10 @@ fn map_auth_err(err: AuthError) -> ApiError {
 }
 
 pub async fn vault_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
-    let status =
-        vault_status(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let root = state.workspace_root();
+    let status = vault_status(&root).map_err(|e| ApiError::Internal(e.to_string()))?;
     let entries = if status.unlocked {
-        vault_list_metadata(&state.workspace_root).unwrap_or_default()
+        vault_list_metadata(&root).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -2340,9 +2359,10 @@ pub async fn vault_init_handler(
     Json(payload): Json<VaultInitBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let status = init_vault(&state.workspace_root, &payload.extra_recipients)
+    let root = state.workspace_root();
+    let status = init_vault(&root, &payload.extra_recipients)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let entries = vault_list_metadata(&state.workspace_root).unwrap_or_default();
+    let entries = vault_list_metadata(&root).unwrap_or_default();
     Ok(Json(json!({ "status": status, "entries": entries })))
 }
 
@@ -2364,8 +2384,9 @@ pub async fn vault_set_handler(
     Json(payload): Json<VaultSetBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
+    let root = state.workspace_root();
     let entry = vault_set_secret(
-        &state.workspace_root,
+        &root,
         &payload.key,
         &payload.value,
         payload.allowed_hosts,
@@ -2373,8 +2394,7 @@ pub async fn vault_set_handler(
         payload.description,
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let status =
-        vault_status(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let status = vault_status(&root).map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({ "entry": entry, "status": status })))
 }
 
@@ -2384,15 +2404,15 @@ pub async fn vault_delete_handler(
     AxumPath(key): AxumPath<String>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let deleted = vault_delete_secret(&state.workspace_root, &key)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let status =
-        vault_status(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let root = state.workspace_root();
+    let deleted =
+        vault_delete_secret(&root, &key).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let status = vault_status(&root).map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted, "status": status })))
 }
 
 pub async fn oauth2_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
-    let profiles = TokenStore::open(&state.workspace_root)
+    let profiles = TokenStore::open(&state.workspace_root())
         .list_meta()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({ "profiles": profiles })))
@@ -2447,23 +2467,17 @@ pub async fn oauth2_token_handler(
         use_pkce: payload.use_pkce,
     };
 
+    let root = state.workspace_root();
+    let wire = state.wire();
     let meta = match payload.grant {
-        recon_core::OAuth2Grant::RefreshToken => Box::pin(refresh_cached_token(
-            &state.workspace_root,
-            &state.wire,
-            env,
-            &params,
-        ))
-        .await
-        .map_err(map_auth_err)?,
-        _ => Box::pin(acquire_client_credentials(
-            &state.workspace_root,
-            &state.wire,
-            env,
-            &params,
-        ))
-        .await
-        .map_err(map_auth_err)?,
+        recon_core::OAuth2Grant::RefreshToken => {
+            Box::pin(refresh_cached_token(&root, &wire, env, &params))
+                .await
+                .map_err(map_auth_err)?
+        }
+        _ => Box::pin(acquire_client_credentials(&root, &wire, env, &params))
+            .await
+            .map_err(map_auth_err)?,
     };
 
     Ok(Json(json!({ "token": meta })))
@@ -2475,7 +2489,7 @@ pub async fn oauth2_evict_handler(
     AxumPath(profile): AxumPath<String>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let deleted = TokenStore::open(&state.workspace_root)
+    let deleted = TokenStore::open(&state.workspace_root())
         .evict(&profile)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({ "deleted": deleted })))
@@ -2524,13 +2538,13 @@ pub async fn sign_preview_handler(
     } else {
         recon_core::HttpMethod::from_token(&payload.method)
     };
+    let ws_root = state.workspace_root();
     let resolved_secret =
-        recon_auth::resolve_single_secret_ref(&state.workspace_root, &payload.secret)
-            .map_err(map_auth_err)?;
+        recon_auth::resolve_single_secret_ref(&ws_root, &payload.secret).map_err(map_auth_err)?;
 
     let preview = if payload.scheme.eq_ignore_ascii_case("aws_sigv4") {
         let ak = recon_auth::resolve_single_secret_ref(
-            &state.workspace_root,
+            &ws_root,
             payload.access_key_id.as_deref().unwrap_or(""),
         )
         .map_err(map_auth_err)?;
@@ -2621,9 +2635,10 @@ pub async fn vault_add_recipient_handler(
     Json(payload): Json<VaultAddRecipientBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let status = vault_add_recipient(&state.workspace_root, &payload.recipient)
+    let root = state.workspace_root();
+    let status = vault_add_recipient(&root, &payload.recipient)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let entries = vault_list_metadata(&state.workspace_root).unwrap_or_default();
+    let entries = vault_list_metadata(&root).unwrap_or_default();
     Ok(Json(json!({ "status": status, "entries": entries })))
 }
 
@@ -2709,11 +2724,11 @@ pub async fn oauth2_pkce_start_handler(
         .insert(session_id.clone(), record);
 
     let sessions_map = state.pkce_sessions.clone();
-    let ws_root = state.workspace_root.clone();
+    let ws_root = state.workspace_root();
+    let wire = state.wire();
     let sid = session_id.clone();
     let timeout_secs = payload.timeout_secs.clamp(5, 600);
     tokio::spawn(async move {
-        let wire = WireClient::new(WireClientConfig::default());
         let outcome =
             Box::pin(session.wait_for_callback(&ws_root, &wire, env_owned.as_ref(), timeout_secs))
                 .await;
@@ -2779,4 +2794,250 @@ pub async fn sandbox_oauth_authorize(
         }
     }
     Ok(Redirect::to(target.as_str()))
+}
+
+pub async fn get_network_settings_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let settings = state.network_settings();
+    let view = redact_network_settings_for_view(&settings);
+    let cookies_count = state.cookie_jar().list().len();
+    let mtls_configured = settings
+        .client_cert_pem_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && settings
+            .client_key_pem_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let custom_ca_configured = settings
+        .ca_pem_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    Ok(Json(json!({
+        "settings": view,
+        "cookies_count": cookies_count,
+        "mtls_configured": mtls_configured,
+        "custom_ca_configured": custom_ca_configured,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SaveNetworkSettingsBody {
+    #[serde(default = "default_true_flag")]
+    pub enable_cookies: bool,
+    #[serde(default)]
+    pub proxy: ProxySettings,
+    #[serde(default)]
+    pub ca_pem_path: Option<String>,
+    #[serde(default)]
+    pub client_cert_pem_path: Option<String>,
+    #[serde(default)]
+    pub client_key_pem_path: Option<String>,
+}
+
+pub async fn save_network_settings_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<SaveNetworkSettingsBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let existing = state.network_settings();
+    let http_proxy = preserve_redacted_proxy_password(
+        payload.proxy.http_proxy,
+        existing.proxy.http_proxy.as_deref(),
+    );
+    let https_proxy = preserve_redacted_proxy_password(
+        payload.proxy.https_proxy,
+        existing.proxy.https_proxy.as_deref(),
+    );
+    let no_proxy: Vec<String> = payload
+        .proxy
+        .no_proxy
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let next_settings = NetworkSettings {
+        enable_cookies: payload.enable_cookies,
+        proxy: ProxySettings {
+            http_proxy,
+            https_proxy,
+            no_proxy,
+        },
+        ca_pem_path: payload
+            .ca_pem_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        client_cert_pem_path: payload
+            .client_cert_pem_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        client_key_pem_path: payload
+            .client_key_pem_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+
+    let next_wire =
+        build_wire_client(&next_settings, state.cookie_jar()).map_err(ApiError::BadRequest)?;
+    let ws_root = state.workspace_root();
+    save_network_settings(&ws_root, &next_settings)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    state.apply_network_settings(next_settings.clone(), next_wire);
+
+    let view = redact_network_settings_for_view(&next_settings);
+    let mtls_configured =
+        next_settings.client_cert_pem_path.is_some() && next_settings.client_key_pem_path.is_some();
+    let custom_ca_configured = next_settings.ca_pem_path.is_some();
+    Ok(Json(json!({
+        "settings": view,
+        "cookies_count": state.cookie_jar().list().len(),
+        "mtls_configured": mtls_configured,
+        "custom_ca_configured": custom_ca_configured,
+    })))
+}
+
+pub async fn list_cookies_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let cookies = state.cookie_jar().list();
+    Ok(Json(json!({ "cookies": cookies })))
+}
+
+#[derive(Deserialize)]
+pub struct SetCookieBody {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    #[serde(default = "default_root_path")]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+}
+
+fn default_root_path() -> String {
+    "/".to_string()
+}
+
+pub async fn set_cookie_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<SetCookieBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let name = payload.name.trim().to_string();
+    let domain = payload.domain.trim().trim_start_matches('.').to_string();
+    if name.is_empty() || domain.is_empty() {
+        return Err(ApiError::BadRequest(
+            "cookie `name` and `domain` must be non-empty".to_string(),
+        ));
+    }
+    state.cookie_jar().set(StoredCookie {
+        name,
+        value: payload.value,
+        domain,
+        path: payload.path,
+        secure: payload.secure,
+        http_only: payload.http_only,
+        expires_at_unix: None,
+        host_only: true,
+    });
+    Ok(Json(json!({ "cookies": state.cookie_jar().list() })))
+}
+
+#[derive(Deserialize)]
+pub struct DeleteCookieQuery {
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn delete_cookies_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(q): Query<DeleteCookieQuery>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    if let (Some(domain), Some(name)) = (q.domain, q.name) {
+        let path = q.path.unwrap_or_else(|| "/".to_string());
+        let deleted = state.cookie_jar().delete(&domain, &path, &name);
+        return Ok(Json(json!({
+            "deleted": deleted,
+            "cookies": state.cookie_jar().list(),
+        })));
+    }
+    state.cookie_jar().clear();
+    Ok(Json(json!({ "cleared": true, "cookies": [] })))
+}
+
+pub async fn list_recent_workspaces_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let ws = load_workspace(&state)?;
+    let recent = state.recent_workspaces();
+    Ok(Json(json!({
+        "current_root": ws.root.display().to_string(),
+        "current_name": ws.config.name,
+        "native_picker_available": state.has_folder_picker(),
+        "recent": recent,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SwitchWorkspaceBody {
+    pub path: String,
+}
+
+pub async fn switch_workspace_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<SwitchWorkspaceBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let target = PathBuf::from(payload.path.trim());
+    let ws = state.switch_workspace(target).map_err(|e| match e {
+        ServerError::InvalidWorkspace { message, .. } => ApiError::BadRequest(message),
+        other => ApiError::Internal(other.to_string()),
+    })?;
+    Ok(Json(json!({
+        "switched": true,
+        "root": ws.root.display().to_string(),
+        "name": ws.config.name,
+    })))
+}
+
+pub async fn pick_workspace_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    if !state.has_folder_picker() {
+        return Err(ApiError::BadRequest(
+            "native OS folder picker is only available inside Recon Desktop".to_string(),
+        ));
+    }
+    let state_clone = state.clone();
+    let picked = tokio::task::spawn_blocking(move || state_clone.pick_workspace_folder())
+        .await
+        .map_err(|e| ApiError::Internal(format!("picker join error: {e}")))?;
+
+    if let Some(dir) = picked {
+        let ws = state.switch_workspace(dir).map_err(|e| match e {
+            ServerError::InvalidWorkspace { message, .. } => ApiError::BadRequest(message),
+            other => ApiError::Internal(other.to_string()),
+        })?;
+        return Ok(Json(json!({
+            "picked": true,
+            "switched": true,
+            "root": ws.root.display().to_string(),
+            "name": ws.config.name,
+        })));
+    }
+
+    Ok(Json(json!({
+        "picked": false,
+        "switched": false,
+    })))
 }

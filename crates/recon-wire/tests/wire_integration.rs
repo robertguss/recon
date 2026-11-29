@@ -204,6 +204,7 @@ async fn tls_https_captures_x509_san_and_tls_timing() {
     let client = WireClient::new(WireClientConfig {
         max_redirects: 3,
         extra_root_cas: vec![cert_der],
+        ..WireClientConfig::default()
     });
     let resp = client.send(cleared, &[]).await.unwrap();
 
@@ -214,4 +215,326 @@ async fn tls_https_captures_x509_san_and_tls_timing() {
     assert!(tls_info.days_remaining > 0);
 
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn cookie_jar_captures_set_cookie_sends_cookie_and_deletes_on_max_age_zero() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/login"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "sid=abc123; Path=/app; HttpOnly")
+                .set_body_json(json!({ "logged_in": true })),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/app/profile"))
+        .and(wiremock::matchers::header("cookie", "sid=abc123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "sid=; Path=/app; Max-Age=0")
+                .set_body_json(json!({ "logged_out": true })),
+        )
+        .mount(&server)
+        .await;
+
+    let client = WireClient::new(WireClientConfig {
+        enable_cookies: true,
+        ..WireClientConfig::default()
+    });
+
+    let login = RequestSpec {
+        id: "login".to_string(),
+        name: "Login".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{}/login", server.uri()),
+        ..RequestSpec::default()
+    };
+    let (r1, t1) = template::resolve_request(&login, None, None).unwrap();
+    let res1 = client
+        .send(inspect_outbound(r1, t1).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(res1.status, 200);
+    assert_eq!(client.cookie_jar().list().len(), 1);
+
+    let profile = RequestSpec {
+        id: "profile".to_string(),
+        name: "Profile".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{}/app/profile", server.uri()),
+        ..RequestSpec::default()
+    };
+    let (r2, t2) = template::resolve_request(&profile, None, None).unwrap();
+    let res2 = client
+        .send(inspect_outbound(r2, t2).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(res2.status, 200);
+
+    let logout = RequestSpec {
+        id: "logout".to_string(),
+        name: "Logout".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{}/logout", server.uri()),
+        ..RequestSpec::default()
+    };
+    let (r3, t3) = template::resolve_request(&logout, None, None).unwrap();
+    let res3 = client
+        .send(inspect_outbound(r3, t3).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(res3.status, 200);
+    assert!(client.cookie_jar().list().is_empty());
+}
+
+#[tokio::test]
+async fn mtls_client_identity_authenticates_and_missing_cert_is_rejected() {
+    recon_wire::tls::ensure_crypto_provider();
+
+    // Generate shared test CA
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_issuer = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    // Server leaf cert signed by CA for `localhost`
+    let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+    // Client leaf cert signed by CA
+    let mut cli_params = rcgen::CertificateParams::new(vec!["recon-client".to_string()]).unwrap();
+    cli_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let cli_key = rcgen::KeyPair::generate().unwrap();
+    let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_pem_path = dir.path().join("ca.pem");
+    let client_cert_path = dir.path().join("client.crt.pem");
+    let client_key_path = dir.path().join("client.key.pem");
+    std::fs::write(&ca_pem_path, ca_issuer.pem()).unwrap();
+    std::fs::write(&client_cert_path, cli_cert.pem()).unwrap();
+    std::fs::write(&client_key_path, cli_key.serialize_pem()).unwrap();
+
+    let mut client_roots = rustls::RootCertStore::empty();
+    client_roots.add(ca_issuer.der().clone()).unwrap();
+    let client_verifier =
+        rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(client_roots))
+            .build()
+            .unwrap();
+
+    let srv_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(srv_key.serialize_der().into());
+    let mut srv_cfg = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(vec![srv_cert.der().clone()], srv_key_der)
+        .unwrap();
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(srv_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    let svc = hyper::service::service_fn(
+                        |_req: hyper::Request<hyper::body::Incoming>| async {
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                http_body_util::Full::new(bytes::Bytes::from_static(
+                                    br#"{"mtls":"ok"}"#,
+                                )),
+                            ))
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    let req = RequestSpec {
+        id: "mtls".to_string(),
+        name: "mTLS Check".to_string(),
+        method: HttpMethod::Get,
+        url: format!("https://localhost:{}/mtls", addr.port()),
+        ..RequestSpec::default()
+    };
+    let (r_ok, t_ok) = template::resolve_request(&req, None, None).unwrap();
+    let c_ok = inspect_outbound(r_ok, t_ok).unwrap();
+
+    // Valid client cert + CA succeeds
+    let mtls_client = WireClient::try_new(WireClientConfig {
+        ca_pem_path: Some(ca_pem_path.clone()),
+        client_identity: Some(recon_wire::TlsClientIdentity {
+            cert_pem_path: client_cert_path,
+            key_pem_path: client_key_path,
+        }),
+        ..WireClientConfig::default()
+    })
+    .unwrap();
+    let resp = mtls_client.send(c_ok, &[]).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(resp.body_text.contains("\"mtls\":\"ok\""));
+
+    // Client without client cert fails handshake against mTLS server
+    let (r_no_cert, t_no_cert) = template::resolve_request(&req, None, None).unwrap();
+    let c_no_cert = inspect_outbound(r_no_cert, t_no_cert).unwrap();
+    let no_cert_client = WireClient::try_new(WireClientConfig {
+        ca_pem_path: Some(ca_pem_path),
+        ..WireClientConfig::default()
+    })
+    .unwrap();
+    assert!(no_cert_client.send(c_no_cert, &[]).await.is_err());
+
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn proxy_routes_http_and_connect_tunnels_https() {
+    recon_wire::tls::ensure_crypto_provider();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Upstream HTTPS server
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls_pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let mut srv_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(srv_cfg));
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_srv_task = tokio::spawn(async move {
+        if let Ok((tcp, _)) = tls_listener.accept().await
+            && let Ok(tls) = acceptor.accept(tcp).await
+        {
+            let svc =
+                hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from_static(
+                            br#"{"tunneled":true}"#,
+                        )),
+                    ))
+                });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                .await;
+        }
+    });
+
+    // Minimal loopback HTTP + CONNECT proxy recording saw_http & saw_connect
+    let saw_http = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_connect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sh = saw_http.clone();
+    let sc = saw_connect.clone();
+
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client_tcp, _)) = proxy_listener.accept().await {
+            let sh = sh.clone();
+            let sc = sc.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1];
+                while buf.len() < 8192 {
+                    if client_tcp.read(&mut b).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    buf.push(b[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                if let Some(rest) = first_line.strip_prefix("CONNECT ") {
+                    sc.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let target = rest.split_whitespace().next().unwrap_or("");
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await {
+                        let _ = client_tcp
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client_tcp, &mut upstream).await;
+                    }
+                } else {
+                    sh.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = client_tcp
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"proxied\":1}\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let proxied_client = WireClient::new(WireClientConfig {
+        extra_root_cas: vec![cert_der],
+        proxy: Some(recon_wire::ProxySettings {
+            http_proxy: Some(proxy_url.clone()),
+            https_proxy: Some(proxy_url),
+            no_proxy: vec!["bypass.local".to_string()],
+        }),
+        ..WireClientConfig::default()
+    });
+
+    // Plain HTTP request routed via proxy
+    let http_req = RequestSpec {
+        id: "proxy-http".to_string(),
+        name: "Proxy HTTP".to_string(),
+        method: HttpMethod::Get,
+        url: "http://upstream.example/hello".to_string(),
+        ..RequestSpec::default()
+    };
+    let (rh, th) = template::resolve_request(&http_req, None, None).unwrap();
+    let res_http = proxied_client
+        .send(inspect_outbound(rh, th).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(res_http.status, 200);
+    assert!(res_http.body_text.contains("\"proxied\":1"));
+    assert!(saw_http.load(std::sync::atomic::Ordering::SeqCst));
+
+    // HTTPS request tunneled via CONNECT
+    let https_req = RequestSpec {
+        id: "proxy-https".to_string(),
+        name: "Proxy HTTPS".to_string(),
+        method: HttpMethod::Get,
+        url: format!("https://localhost:{tls_port}/tunnel"),
+        ..RequestSpec::default()
+    };
+    let (rhs, ths) = template::resolve_request(&https_req, None, None).unwrap();
+    let res_https = proxied_client
+        .send(inspect_outbound(rhs, ths).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(res_https.status, 200);
+    assert!(res_https.body_text.contains("\"tunneled\":true"));
+    assert!(saw_connect.load(std::sync::atomic::Ordering::SeqCst));
+
+    proxy_task.abort();
+    tls_srv_task.abort();
 }

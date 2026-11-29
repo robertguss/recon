@@ -1,13 +1,24 @@
 use crate::waterfall::TlsCertInfo;
 use chrono::{DateTime, Utc};
 use rustls::ClientConfig;
-use rustls_pki_types::{CertificateDer, ServerName};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::*;
+
+/// Client certificate and private key PEM paths for mutual TLS (mTLS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsClientIdentity {
+    /// PEM file containing the client certificate (and optional intermediate chain).
+    pub cert_pem_path: PathBuf,
+    /// PEM file containing the unencrypted PKCS#8/RSA/EC private key.
+    pub key_pem_path: PathBuf,
+}
 
 pub fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
@@ -19,6 +30,25 @@ pub fn ensure_crypto_provider() {
 /// Builds a `rustls::ClientConfig` trusting Mozilla's `webpki-roots` plus any extra custom DER CAs.
 #[must_use]
 pub fn build_tls_config(extra_roots: &[CertificateDer<'static>]) -> Arc<ClientConfig> {
+    build_tls_config_with_options(extra_roots, None, None).unwrap_or_else(|_| {
+        ensure_crypto_provider();
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    })
+}
+
+/// Builds a `rustls::ClientConfig` supporting an optional custom CA PEM bundle and client mTLS identity.
+pub fn build_tls_config_with_options(
+    extra_roots: &[CertificateDer<'static>],
+    ca_pem_path: Option<&Path>,
+    client_identity: Option<&TlsClientIdentity>,
+) -> std::result::Result<Arc<ClientConfig>, String> {
     ensure_crypto_provider();
     let mut roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -26,11 +56,63 @@ pub fn build_tls_config(extra_roots: &[CertificateDer<'static>]) -> Arc<ClientCo
     for cert in extra_roots {
         let _ = roots.add(cert.clone());
     }
-    let mut cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    if let Some(ca_path) = ca_pem_path {
+        let iter = CertificateDer::pem_file_iter(ca_path)
+            .map_err(|e| format!("failed reading custom CA PEM `{}`: {e}", ca_path.display()))?;
+        let mut loaded = 0usize;
+        for item in iter {
+            let cert = item.map_err(|e| {
+                format!("invalid certificate in CA PEM `{}`: {e}", ca_path.display())
+            })?;
+            let _ = roots.add(cert);
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err(format!(
+                "custom CA PEM `{}` contained zero certificates",
+                ca_path.display()
+            ));
+        }
+    }
+
+    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let mut cfg = if let Some(id) = client_identity {
+        let cert_iter = CertificateDer::pem_file_iter(&id.cert_pem_path).map_err(|e| {
+            format!(
+                "failed reading client cert PEM `{}`: {e}",
+                id.cert_pem_path.display()
+            )
+        })?;
+        let mut certs = Vec::new();
+        for item in cert_iter {
+            certs.push(item.map_err(|e| {
+                format!(
+                    "invalid client cert in `{}`: {e}",
+                    id.cert_pem_path.display()
+                )
+            })?);
+        }
+        if certs.is_empty() {
+            return Err(format!(
+                "client cert PEM `{}` contained zero certificates",
+                id.cert_pem_path.display()
+            ));
+        }
+        let key = PrivateKeyDer::from_pem_file(&id.key_pem_path).map_err(|e| {
+            format!(
+                "failed reading client key PEM `{}`: {e}",
+                id.key_pem_path.display()
+            )
+        })?;
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| format!("failed configuring mTLS client identity: {e}"))?
+    } else {
+        builder.with_no_client_auth()
+    };
+
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Arc::new(cfg)
+    Ok(Arc::new(cfg))
 }
 
 /// Converts a hostname or IP string into a `rustls` SNI `ServerName`.

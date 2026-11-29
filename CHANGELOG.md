@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Phase 8 — Desktop & Workbench Craft:**
+  - `recon-wire`: RFC 6265 `CookieJar` (automatic `Set-Cookie` capture & injection across hops/redirects, `Max-Age`/`Expires`, `Domain`/`Path`/`Secure`/`HttpOnly`), custom Root CA + mTLS client identity (`TlsClientIdentity`), and HTTP / HTTPS `CONNECT` tunnel proxy with `no_proxy` bypass rules.
+  - `recon-server`: Live hot-swappable workspaces (`ServerState::switch_workspace`, `/api/v1/workspaces/recent`, `/api/v1/workspaces/switch`, `/api/v1/workspaces/pick`), WebSocket `workspace_switched` broadcast, and `/api/v1/network/settings` + `/api/v1/network/cookies` APIs with `.recon/network.json` persistence and proxy password redaction.
+  - `recon-desktop` (`apps/desktop/src-tauri`): Native OS folder picker via `rfd` and native `File` menu (`Open Workspace Folder…` `CmdOrCtrl+O`, `Recent Workspaces`, `Quit`) with dynamic window titles.
+  - Workbench UI (`ui/`): Multi-tab request bar (`TabBar.tsx`, dirty indicator dots, `⌘1–9`, `⌘S`), draggable `role="separator"` split panes persisted in `localStorage`, lazy-loaded `NetworkSettingsModal.tsx` (Cookies, mTLS & CA, HTTP Proxy), interactive Workspace Switcher dropdown in `TopBar.tsx`, and expanded Playwright E2E coverage.
+- **Phase 7 — CI/CD & Spec Ecosystem:**
+  - `recon-contracts`: **SARIF 2.1.0** drift reporter (`render_drift_sarif`) and bi-directional Zero-PII **OpenAPI 3.1** exporter + YAML/JSON parser & live response schema validator (`export_openapi_31`, `validate_response_against_openapi`).
+  - `recon-core`: Pure-Rust RFC 4180 CSV & JSONL `dataset` loader (`load_dataset_file`, `parse_dataset_str`) plus `resolve_assertions` template expansion.
+  - `recon-cli`, `recon-server`, `recon-mcp` (23 tools), and UI: `recon test --data --markdown-summary --openapi-spec --junit`, `recon drift --sarif`, `recon export openapi`, `recon contract check-openapi`, `/api/v1/drift/sarif`, `/api/v1/openapi/export`, `/api/v1/openapi/check`, `recon_export_openapi`, `recon_check_openapi`, and UI Copy SARIF / OpenAPI 3.1 Export & Validation controls.
+
+### Fixed
+- `.github/workflows/release.yml`: Updated retired `macos-14` runners to `macos-15` across macOS CLI and Tauri Desktop build matrix entries.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

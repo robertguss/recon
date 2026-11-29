@@ -17,7 +17,7 @@
     "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "Local-first, code-aware & agent-safe API engineering studio",
-    "longDescription": "Recon combines Git-native .http collections, SQLite Flight Recorder, maskkeel PII Airlock, Outbound Secret Firewall, Age encrypted vault, Rhai scripting, SSE/WS/GraphQL/gRPC protocols, and a 21-tool MCP server.",
+    "longDescription": "Recon combines Git-native .http collections, SQLite Flight Recorder, maskkeel PII Airlock, Outbound Secret Firewall, Age encrypted vault, Rhai scripting, Cookie Jar/mTLS/Proxy controls, OpenAPI 3.1/SARIF/JUnit reporters, a native workspace switcher, SSE/WS/GraphQL/gRPC protocols, and a 23-tool MCP server.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

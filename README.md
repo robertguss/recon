@@ -7,7 +7,7 @@
 
 > **Install / Download:** Install from source with `cargo install --path crates/recon-cli`, or grab prebuilt CLI & Tauri v2 desktop binaries (Linux, macOS, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/robertguss/recon/releases).
 
-Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections (`# @auth`, `# @pre-script`, `# @post-script`), an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, a Zero-Plaintext Age crypto vault (`age://` + `env://` + `op://` + `keychain://`), OAuth 2.0/PKCE/AWS SigV4/HMAC signers unified across HTTP/SSE/WS/GraphQL/gRPC, a sandboxed Rhai scripting engine (`recon-script`), and a 21-tool Model Context Protocol (MCP) server for AI coding agents.
+Recon combines an embedded Linear-grade multi-tab web & Tauri v2 desktop client (with Cookie Jar, mTLS, HTTP/CONNECT proxy, resizable split panes & native workspace switcher), Git-friendly `.http` collections (`# @auth`, `# @pre-script`, `# @post-script`), an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, a Zero-Plaintext Age crypto vault (`age://` + `env://` + `op://` + `keychain://`), OAuth 2.0/PKCE/AWS SigV4/HMAC signers unified across HTTP/SSE/WS/GraphQL/gRPC, a sandboxed Rhai scripting engine (`recon-script`), SARIF 2.1.0 & OpenAPI 3.1 CI tooling, and a 23-tool Model Context Protocol (MCP) server for AI coding agents.
 
 ---
 
@@ -22,12 +22,13 @@ Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-frien
 | **OAuth 2.0 & Request Signing** | **Client Credentials, Refresh, PKCE UI loopback, AWS SigV4, HMAC-SHA256/512** across HTTP & protocols | Cloud-synced OAuth | Basic OAuth2 | Cloud/plugin auth |
 | **Pre/Post Scripting** | **Pure-Rust 50k-op Rhai sandbox (`recon-script`)** with Zero-Secret isolation & Postman migration | Node/custom JS VM | Node JS | Node JS |
 | **PII Airlock & Compliance Receipts** | **Deterministic `maskkeel` HMAC-SHA256**, zero-leak check, SHA-256 receipt | Not built-in | Not built-in | Not built-in |
-| **CI Runner Limits** | **Unlimited** local/CI (`recon test`, exit `0`/`1`/`2`) | Collection runner limits on free tiers | Unlimited CLI | Inso CLI |
-| **Code-to-Collection Drift Radar** | **Tree-sitter AST + OpenAPI + Flight** 3-way drift & ODCS v3.2.0 | OpenAPI lint only | None | OpenAPI lint |
+| **CI Runner Limits** | **Unlimited** local/CI (`recon test`, CSV/JSONL `--data`, JUnit XML, Markdown summary) | Collection runner limits on free tiers | Unlimited CLI | Inso CLI |
+| **Code-to-Collection Drift & Specs** | **Tree-sitter AST + OpenAPI 3.1 + Flight** 3-way drift, **SARIF 2.1.0**, ODCS v3.2.0 & live OpenAPI schema validation | OpenAPI lint only | None | OpenAPI lint |
 | **SSE / AI Stream Telemetry** | **OpenAI / Anthropic / Gemini token decoder, TTFT & tok/s** | Basic SSE stream view | Basic SSE | Basic SSE |
 | **Native gRPC (Zero `protoc`)** | **Pure Rust `protox` + `prost-reflect`** over HTTP/2 (`h2`/`h2c`) | Requires `.proto` upload / electron | Experimental | Requires local setup |
 | **Micro-Load & DAG Flows** | **Built-in `HdrHistogram` SLA runner + TOML DAGs + `fetchkeel` export** | Cloud runner limits | Sequential runs only | Basic chaining |
-| **AI Agent / MCP Integration** | **21-tool stdio MCP server** strictly behind Policy & PII Airlock (Zero-Plaintext vault metadata) | External/beta cloud agent | Not built-in | Not built-in |
+| **Desktop Transport & Multi-Tab Craft** | **RFC 6265 Cookie Jar, mTLS, HTTP/CONNECT Proxy, Multi-Tab Workbench, Hot-Swap Workspaces** | Cloud cookies + Electron | Basic cookies | Basic cookies |
+| **AI Agent / MCP Integration** | **23-tool stdio MCP server** strictly behind Policy & PII Airlock (Zero-Plaintext vault metadata) | External/beta cloud agent | Not built-in | Not built-in |
 
 ---
 
@@ -62,14 +63,19 @@ Run requests, Twin-Runs, CI suites, code scanning, contracts, workflows, and mod
 # Execute all saved .http requests & assertions (exit 0 pass, 1 assertion/SLA/firewall fail, 2 error)
 recon test --env local
 
+# Data-driven CI runner with OpenAPI 3.1 contract validation, JUnit XML & GitHub Step Summary
+recon test --env local --data cases.csv --openapi-spec api.openapi.yaml --junit junit.xml --markdown-summary summary.md
+
 # Twin-Run a request concurrently across two environments and inspect the semantic diff
 recon twin "List Students" --env-a local --env-b staging
 
-# Scan source code via Tree-sitter AST and link routes to `.http` files (# @handler)
+# Scan source code via Tree-sitter AST, emit SARIF 2.1.0 drift report & sync `# @handler` links
 recon scan . --sync
-recon drift --fail-on-breaking
+recon drift --fail-on-breaking --sarif drift.sarif
 
-# Infer or validate ODCS v3.2.0 contracts & export Zero-PII Bug Report Capsules
+# Export Zero-PII OpenAPI 3.1 YAML, validate runs, infer ODCS v3.2.0 & export Bug Report Capsules
+recon export openapi -o api.openapi.yaml --title "My API" --version "1.0.0"
+recon contract check-openapi api.openapi.yaml <run-id>
 recon contract infer <run-id> -o api.odcs.yaml
 recon capsule export <run-id> -o bug.capsule.json
 
@@ -103,31 +109,31 @@ recon auth sign-preview --scheme aws_sigv4 --url https://iam.amazonaws.com/?Acti
 
 ---
 
-## Workspace Crates Architecture (Phases 1–6)
+## Workspace Crates Architecture (Phases 1–8)
 
 All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV `1.90`, and zero panics across FFI/network boundaries.
 
 | Crate | Purpose |
 | :--- | :--- |
-| [`recon-core`](file:///home/exedev/Projects/recon/crates/recon-core) | Git-native `.http` parser/serializer, importers (curl, Postman v2.1, Insomnia v4, Bruno `.bru`, OpenAPI 3, HAR), semantic JSON diff, code/type generators |
+| [`recon-core`](file:///home/exedev/Projects/recon/crates/recon-core) | Git-native `.http` parser/serializer, RFC 4180 CSV & JSONL dataset loader (`load_dataset_file`), importers (curl, Postman v2.1, Insomnia v4, Bruno `.bru`, OpenAPI 3, HAR), semantic JSON diff, code/type generators |
 | [`recon-airlock`](file:///home/exedev/Projects/recon/crates/recon-airlock) | Typestate Outbound Secret Firewall (`inspect_outbound`), deterministic `maskkeel` PII pseudonymizer, Reversible Alias Map, Zero-PII `ComplianceReceipt` |
-| [`recon-wire`](file:///home/exedev/Projects/recon/crates/recon-wire) | Hyper/Rustls HTTP/1.1 & HTTP/2 wire engine with DNS/TCP/TLS/TTFB/Download timing waterfall, TLS/mTLS cert telemetry, cookie jar |
+| [`recon-wire`](file:///home/exedev/Projects/recon/crates/recon-wire) | Hyper/Rustls HTTP/1.1 & HTTP/2 wire engine with DNS/TCP/TLS/TTFB/Download waterfall, custom Root CA + mTLS client certificates, RFC 6265 Cookie Jar, HTTP / HTTPS `CONNECT` proxy + `no_proxy` bypass |
 | [`recon-flight`](file:///home/exedev/Projects/recon/crates/recon-flight) | Append-only SHA-256 hash-chained SQLite Flight Recorder, FTS5 full-text search, volatile path ignore rules |
 | [`recon-scan`](file:///home/exedev/Projects/recon/crates/recon-scan) | Tree-sitter multi-language code scanner (Rust/Axum/Actix, TS/Express/Next/Fastify, Python/FastAPI/Flask, Go/Gin/Chi, Ruby/Rails, Elixir/Phoenix) |
-| [`recon-contracts`](file:///home/exedev/Projects/recon/crates/recon-contracts) | Three-way Drift Radar, ODCS v3.2.0 (`datakeel`) schema inference/validation, verifiable Zero-PII `.capsule.json` export & replay |
+| [`recon-contracts`](file:///home/exedev/Projects/recon/crates/recon-contracts) | Three-way Drift Radar, SARIF 2.1.0 reporter (`render_drift_sarif`), Zero-PII OpenAPI 3.1 export & schema validator, ODCS v3.2.0 (`datakeel`) contracts, verifiable `.capsule.json` export & replay |
 | [`recon-proxy`](file:///home/exedev/Projects/recon/crates/recon-proxy) | Freeze-to-Mock localhost server with Chaos injection, zero-cert Reverse Capture Proxy, Shadow Mirror, live `notify` Watch Daemon |
 | [`recon-lab`](file:///home/exedev/Projects/recon/crates/recon-lab) | Topological DAG workflow engine (`*.flow.toml`), `HdrHistogram` micro-load tester with p95/p99 SLA budgets, smart pagination + `fetchkeel` TOML synthesis |
 | [`recon-proto`](file:///home/exedev/Projects/recon/crates/recon-proto) | SSE & OpenAI/Anthropic/Gemini LLM stream inspector (TTFT & tok/s), interactive/scripted WebSockets, GraphQL + `__schema`, pure-Rust zero-`protoc` gRPC |
 | [`recon-auth`](file:///home/exedev/Projects/recon/crates/recon-auth) | Git-committed Age X25519 team vault (`.recon.secrets.age`), pluggable secret URIs (`age://`, `env://`, `file://`, `op://`, `keychain://`), OAuth 2.0/PKCE lifecycle, pure-Rust AWS SigV4 & HMAC-SHA256/512 signers |
 | [`recon-script`](file:///home/exedev/Projects/recon/crates/recon-script) | Sandboxed, 50k-op bounded pure-Rust Rhai pre-request & post-response scripting engine (`# @pre-script`, `# @post-script`, `expect()`, `env_set()`) with Zero-Secret isolation |
-| [`recon-mcp`](file:///home/exedev/Projects/recon/crates/recon-mcp) | 21-tool stdio JSON-RPC 2.0 MCP server strictly gated by Agent Policy, PII Airlock & Zero-Plaintext vault controls |
-| [`recon-server`](file:///home/exedev/Projects/recon/crates/recon-server) | Localhost Axum + WebSocket server embedding `ui/dist/` and offline protocol + OAuth 2.0 sandboxes |
-| [`recon-cli`](file:///home/exedev/Projects/recon/crates/recon-cli) | Unified `recon` CLI (`vault`, `auth`, `send`, `twin`, `test`, `sse`, `ws`, `graphql`, `grpc`, `mcp`, `skill`) with TTY-aware `--format auto\|human\|agent\|json` |
-| [`recon-desktop`](file:///home/exedev/Projects/recon/apps/desktop/src-tauri) | Native Tauri v2 desktop wrapper reusing `recon-server` directly (zero Electron) |
+| [`recon-mcp`](file:///home/exedev/Projects/recon/crates/recon-mcp) | 23-tool stdio JSON-RPC 2.0 MCP server strictly gated by Agent Policy, PII Airlock & Zero-Plaintext vault controls |
+| [`recon-server`](file:///home/exedev/Projects/recon/crates/recon-server) | Hot-swappable localhost Axum + WebSocket server embedding `ui/dist/` (multi-tab workbench, resizable panes, Cookie Jar/mTLS/Proxy APIs, recent workspaces) and offline protocol + OAuth 2.0 sandboxes |
+| [`recon-cli`](file:///home/exedev/Projects/recon/crates/recon-cli) | Unified `recon` CLI (`test`, `drift`, `export`, `contract`, `vault`, `auth`, `send`, `twin`, `sse`, `ws`, `graphql`, `grpc`, `mcp`, `skill`) with TTY-aware `--format auto\|human\|agent\|json`, JUnit XML & Markdown summaries |
+| [`recon-desktop`](file:///home/exedev/Projects/recon/apps/desktop/src-tauri) | Native Tauri v2 desktop wrapper reusing `recon-server` directly with `rfd` OS folder picker and `File` menu (`Open Workspace Folder…`, `Recent Workspaces`) |
 
 ---
 
-## MCP Configuration for AI Coding Agents (21 Tools)
+## MCP Configuration for AI Coding Agents (23 Tools)
 
 Add Recon to **Claude Code**, **Codex**, or **Cursor** (`~/.claude.json`, `.mcp.json`, or Cursor MCP settings):
 
@@ -146,7 +152,7 @@ Add Recon to **Claude Code**, **Codex**, or **Cursor** (`~/.claude.json`, `.mcp.
 ```
 
 Available MCP tools exposed over stdio JSON-RPC 2.0:
-- **Collections & Discovery:** `recon_list_workspace`, `recon_get_request`, `recon_scan_codebase`, `recon_drift_report`
+- **Collections, Discovery & Specs:** `recon_list_workspace`, `recon_get_request`, `recon_scan_codebase`, `recon_drift_report`, `recon_export_openapi`, `recon_check_openapi`
 - **Safe Execution & Comparison:** `recon_send_request`, `recon_twin_run`, `recon_diff_runs`, `recon_inspect_run`, `recon_search_history`
 - **Compliance & Incident Sharing:** `recon_airlock_verify`, `recon_export_capsule`, `recon_mock_export`
 - **Workflows, Load & Ingestion:** `recon_run_flow`, `recon_load_test`, `recon_paginate`

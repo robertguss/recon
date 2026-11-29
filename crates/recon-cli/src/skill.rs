@@ -6,7 +6,7 @@ description: Code- and PII-safe API reconnaissance CLI + MCP cockpit (`recon`). 
 
 # Recon CLI & MCP Skill (DX + AX)
 
-Recon is a local-first API reconnaissance console combining Git-native `.http` collections, a SQLite WAL + FTS5 Flight Recorder (`.recon/flight.db`), a `maskkeel`-parity PII Airlock, an Outbound Secret Leak Firewall, and a native MCP server.
+Recon is a local-first API reconnaissance console combining Git-native `.http` collections, a SQLite WAL + FTS5 Flight Recorder (`.recon/flight.db`), a `maskkeel`-parity PII Airlock, an Outbound Secret Leak Firewall, and a 23-tool native MCP server.
 
 ## Primary Workflows
 
@@ -19,17 +19,18 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
 3. **Compare local vs staging behavior (Twin-Run):**
    - MCP: `recon_twin_run(request="List Students", env_a="local", env_b="staging")`
    - CLI: `recon twin "List Students" --env-a local --env-b staging --format agent`
-4. **Execute safe tests with assertions:**
-   - CLI: `recon test --env local --format agent`
+4. **Execute data-driven CI suites with assertions, OpenAPI checks & reporters:**
+   - CLI: `recon test --env local --data cases.csv --openapi-spec api.openapi.yaml --junit junit.xml --markdown-summary summary.md --format agent`
 5. **Verify Airlock & SHA-256 hash chain integrity:**
    - CLI: `recon airlock verify --format agent`
 6. **Code-Aware Route Discovery & Grounding:**
    - MCP: `recon_scan_codebase(path?, sync?)` (populates `# @handler <file>:<line>`)
    - CLI: `recon scan . --sync --format agent`
    - Note: `recon_inspect_run` automatically enriches `handler_location` (`file:line`) and `drift_warnings` for failed endpoints.
-7. **Three-Way Drift Radar & ODCS v3.2.0 Contracts (`datakeel` parity):**
-   - MCP: `recon_drift_report(path?)`
-   - CLI: `recon drift --fail-on-breaking --format agent`
+7. **Three-Way Drift Radar, SARIF 2.1.0, OpenAPI 3.1 & ODCS v3.2.0 Contracts (`datakeel` parity):**
+   - MCP: `recon_drift_report(path?)`, `recon_export_openapi(title?, version?)`, `recon_check_openapi(spec_yaml_or_json, run_id)`
+   - CLI: `recon drift --fail-on-breaking --sarif drift.sarif --format agent`
+   - CLI: `recon export openapi -o api.openapi.yaml` / `recon contract check-openapi api.openapi.yaml <run-id>`
    - CLI: `recon contract infer <run-id> -o api.odcs.yaml` / `recon contract check api.odcs.yaml <run-id>`
 8. **Zero-PII Bug Report Capsules:**
    - MCP: `recon_export_capsule(run_id, markdown?)`
@@ -40,7 +41,7 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
 10. **DAG Workflows, Micro-Load Lab & `fetchkeel` Pagination:**
    - MCP: `recon_run_flow(flow_path, env?)` / `recon_load_test(request, total_requests<=500, concurrency<=25, ...)` / `recon_paginate(request, ...)`
    - CLI: `recon flow run flows/onboard.flow.toml` / `recon load <req> -n 100 -c 10 --p99-budget-ms 150` / `recon paginate <req> --airlock --emit-fetchkeel stream.toml`
-11. **Real-Time & Typed Protocols (SSE/AI Streams, WebSocket, GraphQL, Zero-`protoc` gRPC — 21 MCP tools):**
+11. **Real-Time & Typed Protocols (SSE/AI Streams, WebSocket, GraphQL, Zero-`protoc` gRPC — 23 MCP tools):**
    - MCP: `recon_sse_stream(target|url, ...)` / `recon_ws_exchange(target|url, messages?)` / `recon_graphql(url, query|introspect)` / `recon_grpc_call(proto_files, inspect_only|service+method)`
    - CLI: `recon sse <req> --airlock` / `recon ws wss://... --send '{...}' --airlock` / `recon graphql <url> --introspect` / `recon grpc <endpoint> --proto api.proto --service Svc --method Call`
 12. **Auth, Secrets & Age Crypto Vault (Zero-Plaintext over MCP/UI, Unified Across All Protocols):**
@@ -50,6 +51,8 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
    - MCP (Zero-Plaintext): `recon_vault_list` / `recon_auth_status`.
 13. **Sandboxed Rhai Scripting (`recon-script`, Zero-Secret Isolation):**
    - Pure-Rust 50k-op capped Rhai hooks (`# @pre-script` & `# @post-script`): `env_get(k)` (plain config only; never secrets), `env_set(k, v)`, `req_set_header(k, v)`, `req_set_query(k, v)`, `expect(cond, label)`, `log(msg)`, `uuid()`, `sha256_hex(s)`, `res.status`, `res.json`, `res.headers`.
+14. **Transport Controls & Hot-Swappable Desktop Workspaces:**
+   - `recon-wire` supports RFC 6265 Cookie Jar capture/injection, custom Root CA + mTLS client certs, HTTP/HTTPS `CONNECT` proxy + `no_proxy` bypass, and live UI/Desktop workspace switching (`recon ui` + Tauri v2 native folder picker).
 
 ## Safety Contract
 

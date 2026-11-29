@@ -123,7 +123,7 @@ test.describe('Recon End-to-End UI Suite', () => {
       .fill('expect(res.status == 200, "rhai ok"); log("e2e script ran");');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page.getByText('script: rhai ok')).toBeVisible();
-    await expect(page.getByText('e2e script ran')).toBeVisible();
+    await expect(page.getByText('e2e script ran', { exact: true })).toBeVisible();
 
     // 4. Outbound Secret Leak Firewall blocks Stripe Prod Key Leak Check
     await page.getByRole('button', { name: /Stripe Prod Key Leak Check/i }).click();
@@ -220,6 +220,81 @@ test.describe('Recon End-to-End UI Suite', () => {
 
     await page.keyboard.press('Escape');
     await expect(page.getByText('Auth & Secrets Vault')).toBeHidden();
+
+    // Multi-tab workbench + dirty tracking + close
+    await expect(page.getByRole('tab')).toHaveCount(1);
+    await page.getByRole('button', { name: /Stripe Prod Key Leak Check/i }).click();
+    await expect(page.getByRole('tab')).toHaveCount(2);
+    await page.getByRole('button', { name: 'New tab' }).click();
+    await expect(page.getByRole('tab')).toHaveCount(3);
+    await page.getByPlaceholder('Request name').fill('Draft Healthcheck');
+    await expect(
+      page.locator('[role="tab"][aria-selected="true"] [data-dirty="true"]')
+    ).toBeVisible();
+    await page.getByRole('tab').first().click();
+    await page.getByRole('tab', { name: /Draft Healthcheck/i }).click();
+    await expect(page.getByPlaceholder('Request name')).toHaveValue('Draft Healthcheck');
+    await page
+      .getByRole('tab', { name: /Draft Healthcheck/i })
+      .getByRole('button', { name: 'Close tab' })
+      .click();
+    await expect(page.getByRole('tab')).toHaveCount(2);
+
+    // Resizable split panes persist splitRatio in localStorage
+    const splitter = page.getByRole('separator', {
+      name: 'Resize request and response panes',
+    });
+    await expect(splitter).toBeVisible();
+    const box = await splitter.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x - 40, box.y + box.height / 2, { steps: 5 });
+      await page.mouse.up();
+    }
+    const splitVal = await page.evaluate(() =>
+      window.localStorage.getItem('recon.splitRatio')
+    );
+    expect(Number(splitVal)).toBeGreaterThanOrEqual(0.28);
+    expect(Number(splitVal)).toBeLessThanOrEqual(0.72);
+
+    // Network Settings modal: Cookie Jar + HTTP Proxy
+    await page.getByRole('button', { name: 'Network & Cookies' }).click();
+    await expect(
+      page.getByRole('dialog', { name: /Network, Cookie Jar/i })
+    ).toBeVisible();
+    await page.getByPlaceholder('Name (e.g. session)').fill('e2e_sid');
+    await page.getByPlaceholder('Value').fill('tok123');
+    await page.getByRole('button', { name: 'Add Cookie' }).click();
+    await expect(page.getByRole('cell', { name: 'e2e_sid', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Clear All' }).click();
+    await expect(page.getByText(/Cookie jar is empty/i)).toBeVisible();
+    await page.getByRole('button', { name: 'HTTP Proxy' }).click();
+    await page
+      .getByPlaceholder('localhost, 127.0.0.1, .internal')
+      .fill('localhost, 127.0.0.1');
+    await page.getByRole('button', { name: 'Save Network Settings' }).click();
+    await expect(page.getByText(/Network settings saved/i)).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(
+      page.getByRole('dialog', { name: /Network, Cookie Jar/i })
+    ).toBeHidden();
+
+    // Drift & ODCS: SARIF + OpenAPI 3.1 export
+    await page.getByRole('button', { name: /Drift & ODCS/i }).click();
+    await expect(page.getByRole('button', { name: /Copy SARIF/i })).toBeVisible();
+    await page.getByRole('button', { name: /Export OpenAPI 3\.1 YAML/i }).click();
+    await expect(
+      page.getByPlaceholder(/Export OpenAPI 3\.1 YAML/i)
+    ).toHaveValue(/openapi:\s*["']?3\.1\.0["']?/);
+
+    // Workspace Switcher dropdown
+    await page.getByRole('button', { name: 'Switch workspace' }).click();
+    await expect(page.getByText('Recent Workspaces')).toBeVisible();
+    await expect(page.getByLabel('Workspace path')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByLabel('Workspace path')).toBeHidden();
 
     // Theme switcher toggles html[data-theme="light"] and back to "dark"
     const themeBtn = page.getByTitle('Toggle Obsidian / Daylight theme');

@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1.0"
 recon-server = { path = "../../../crates/recon-server" }
+rfd = "0.18"
 tauri = { version = "2", features = [] }
 tokio = { version = "1.54", features = ["rt-multi-thread"] }
 url = "2.5"
