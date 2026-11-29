@@ -1,10 +1,16 @@
 use recon_airlock::{ComplianceReceipt, MaskConfig, MaskEngine};
 use recon_contracts::{
-    DriftSeverity, LogicalType, compute_three_way_drift, export_capsule, infer_odcs_from_samples,
-    parse_odcs_yaml, render_capsule_markdown, replay_capsule, serialize_odcs_yaml,
-    validate_json_against_odcs, verify_capsule,
+    DriftSeverity, LogicalType, SARIF_SCHEMA_URL, compute_three_way_drift, export_capsule,
+    export_openapi_31, infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc,
+    render_capsule_markdown, render_drift_sarif, replay_capsule, serialize_odcs_yaml,
+    serialize_openapi_yaml, validate_json_against_odcs, validate_response_against_openapi,
+    verify_capsule,
 };
-use recon_core::{AssertionResult, HeaderEntry, HttpMethod, RequestSpec, Workspace};
+use recon_core::importers::openapi::parse_openapi;
+use recon_core::{
+    AssertionResult, AuthConfig, BodySpec, EnvValue, EnvironmentSpec, HeaderEntry, HttpMethod,
+    KeyValue, RequestSpec, Workspace, WorkspaceConfig,
+};
 use recon_flight::{ActorKind, RunRecord};
 use recon_scan::{SourceLocation, scan_repository};
 use recon_wire::{TimingWaterfall, WireClient, WireClientConfig};
@@ -392,4 +398,263 @@ async fn bug_capsule_zero_pii_tamper_evidence_and_wiremock_replay() {
     assert_eq!(replay.live_status, 200);
     assert!(replay.status_changed);
     assert!(!replay.identical);
+}
+
+#[test]
+fn openapi_31_export_airlocks_pii_roundtrips_and_validates_live_responses() {
+    let dir = TempDir::new().unwrap();
+    let mut env_vars = indexmap::IndexMap::new();
+    env_vars.insert(
+        "base_url".to_string(),
+        EnvValue::Plain("https://api.campus.edu/v1".to_string()),
+    );
+    env_vars.insert(
+        "API_SECRET".to_string(),
+        EnvValue::secret(
+            "sk_live_openapi_secret_999",
+            "API_SECRET",
+            vec!["api.campus.edu".to_string()],
+        ),
+    );
+    let mut envs = std::collections::BTreeMap::new();
+    envs.insert(
+        "prod".to_string(),
+        EnvironmentSpec {
+            name: "prod".to_string(),
+            variables: env_vars,
+        },
+    );
+
+    let ws = Workspace {
+        root: dir.path().to_path_buf(),
+        config: WorkspaceConfig {
+            name: "Campus API".to_string(),
+            default_env: "prod".to_string(),
+            ..WorkspaceConfig::default()
+        },
+        environments: envs,
+        requests: vec![
+            RequestSpec {
+                id: "list-students".to_string(),
+                name: "List Students".to_string(),
+                folder: Some("Registrar".to_string()),
+                method: HttpMethod::Get,
+                url: "{{base_url}}/students".to_string(),
+                query: vec![KeyValue::new("limit", "25")],
+                auth: AuthConfig::Bearer {
+                    token: "{{API_SECRET}}".to_string(),
+                },
+                ..RequestSpec::default()
+            },
+            RequestSpec {
+                id: "create-student".to_string(),
+                name: "Create Student".to_string(),
+                folder: Some("Registrar".to_string()),
+                method: HttpMethod::Post,
+                url: "{{base_url}}/students/{{student_id}}".to_string(),
+                body: BodySpec::Json(r#"{"program":"MDiv","credits":12}"#.to_string()),
+                ..RequestSpec::default()
+            },
+        ],
+    };
+
+    let pii_body = json!({
+        "students": [
+            {
+                "id": "101",
+                "email": "elena.original@westminster.edu",
+                "ssn": "123-45-6789",
+                "gpa": 3.9,
+                "advisor_note": null
+            },
+            {
+                "id": "102",
+                "email": "marcus.real@westminster.edu",
+                "ssn": "987-65-4321",
+                "gpa": 4,
+                "advisor_note": "Honors"
+            }
+        ],
+        "leaked_token": "sk_live_openapi_secret_999"
+    })
+    .to_string();
+
+    let run = sample_run(
+        5,
+        "list-students",
+        "prod",
+        "https://api.campus.edu/v1/students",
+        200,
+        false,
+        &pii_body,
+    );
+
+    let mask_cfg = MaskConfig {
+        email_domain: Some("example.edu".to_string()),
+        date_shift_days: Some(30),
+        columns: [
+            ("email".to_string(), recon_airlock::MaskStrategy::Email),
+            ("ssn".to_string(), recon_airlock::MaskStrategy::Ssn),
+        ]
+        .into_iter()
+        .collect(),
+        ..MaskConfig::default()
+    };
+    let engine = MaskEngine::new("openapi-salt", Some("example.edu"), 30);
+
+    let spec = export_openapi_31(
+        &ws,
+        &[run],
+        Some("Campus Spec"),
+        Some("2.0.0"),
+        Some(&engine),
+        Some(&mask_cfg),
+    );
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert_eq!(spec["info"]["title"], "Campus Spec");
+
+    let yaml = serialize_openapi_yaml(&spec).unwrap();
+    for forbidden in [
+        "elena.original@westminster.edu",
+        "marcus.real@westminster.edu",
+        "123-45-6789",
+        "sk_live_openapi_secret_999",
+    ] {
+        assert!(
+            !yaml.contains(forbidden),
+            "sensitive value `{forbidden}` leaked into OpenAPI YAML"
+        );
+    }
+
+    // Round-trip via recon-core OpenAPI importer!
+    let reimported = parse_openapi(&yaml).expect("exported OpenAPI YAML re-imports cleanly");
+    assert_eq!(reimported.requests.len(), 2);
+    assert!(
+        reimported
+            .requests
+            .iter()
+            .any(|r| r.url.contains("/students/{student_id}"))
+    );
+
+    // Live response validation (including server base path + parameterized path + nullable 3.1 + $ref + 2XX)
+    let schema_doc = parse_openapi_doc(
+        &json!({
+            "openapi": "3.1.0",
+            "servers": [{ "url": "https://api.campus.edu/v1" }],
+            "paths": {
+                "/students/{id}": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "$ref": "#/components/schemas/Student" }
+                                    }
+                                }
+                            },
+                            "2XX": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "required": ["accepted"],
+                                            "properties": { "accepted": { "type": "boolean" } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": {
+                "schemas": {
+                    "Student": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "gpa", "meta"],
+                        "properties": {
+                            "id": { "type": "string", "minLength": 2 },
+                            "gpa": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+                            "nickname": { "type": ["string", "null"] },
+                            "meta": {
+                                "type": "object",
+                                "required": ["created_at"],
+                                "properties": {
+                                    "created_at": { "type": "string", "format": "date" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ok_live = validate_response_against_openapi(
+        &schema_doc,
+        "GET",
+        "https://api.campus.edu/v1/students/42",
+        200,
+        &json!({
+            "id": "s-42",
+            "gpa": 3.8,
+            "nickname": null,
+            "meta": { "created_at": "2026-11-29" }
+        }),
+    );
+    assert!(ok_live.valid, "violations: {:?}", ok_live.violations);
+    assert_eq!(ok_live.matched_path.as_deref(), Some("/students/{id}"));
+    assert_eq!(ok_live.matched_status.as_deref(), Some("200"));
+
+    // 2XX fallback works for 202
+    let accepted = validate_response_against_openapi(
+        &schema_doc,
+        "GET",
+        "/v1/students/42",
+        202,
+        &json!({ "accepted": true }),
+    );
+    assert!(accepted.valid, "violations: {:?}", accepted.violations);
+    assert_eq!(accepted.matched_status.as_deref(), Some("2XX"));
+
+    // Violations: missing required, type mismatch, extra property
+    let bad_live = validate_response_against_openapi(
+        &schema_doc,
+        "GET",
+        "/students/42",
+        200,
+        &json!({
+            "id": "s-42",
+            "gpa": "wrong-type",
+            "extra": true
+        }),
+    );
+    assert!(!bad_live.valid);
+    assert!(
+        bad_live
+            .violations
+            .iter()
+            .any(|v| v.code == "OPENAPI_REQUIRED_MISSING" && v.json_path == "$.meta")
+    );
+    assert!(
+        bad_live
+            .violations
+            .iter()
+            .any(|v| v.code == "OPENAPI_TYPE_MISMATCH" && v.json_path == "$.gpa")
+    );
+    assert!(
+        bad_live
+            .violations
+            .iter()
+            .any(|v| v.code == "OPENAPI_ADDITIONAL_PROPERTY" && v.json_path == "$.extra")
+    );
+
+    // SARIF 2.1.0 report end-to-end check
+    let drift_report = compute_three_way_drift(None, &ws, &[]);
+    let sarif = render_drift_sarif(&drift_report, "0.1.0");
+    assert_eq!(sarif["$schema"], SARIF_SCHEMA_URL);
+    assert_eq!(sarif["version"], "2.1.0");
 }

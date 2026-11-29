@@ -494,6 +494,7 @@ message HelloRes { string message = 1; }
         server.uri()
     );
     std::fs::write(d8.join("collections/scripted.http"), scripted_http).unwrap();
+    let d8_after = d8.clone();
     tokio::task::spawn_blocking(move || {
         recon_cmd()
             .args(["--workspace"])
@@ -505,4 +506,172 @@ message HelloRes { string message = 1; }
     })
     .await
     .unwrap();
+
+    // 10. Phase 7: data-driven CSV runner (--data), rich JUnit XML (--junit), Markdown summary (--markdown-summary),
+    //     OpenAPI 3.1 live validation (--openapi-spec), SARIF drift export, & OpenAPI export/check commands.
+    Mock::given(method("GET"))
+        .and(path("/v1/students/101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "101",
+            "program": "MDiv",
+            "gpa": 3.9
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/students/102"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "102",
+            "program": "MA",
+            "gpa": 3.7
+        })))
+        .mount(&server)
+        .await;
+
+    std::fs::write(
+        d8_after.join("environments/local.toml"),
+        format!("base_url = \"{}\"\n", server.uri()),
+    )
+    .unwrap();
+    std::fs::write(
+        d8_after.join("collections/data-driven.http"),
+        r#"### Lookup Student
+# @name Lookup Student
+# @assert status == 200
+# @assert jsonpath $.program == {{expected_program}}
+# @post-script log("checked " + res.json.id);
+GET {{base_url}}/v1/students/{{student_id}}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d8_after.join("rows.csv"),
+        "_name,student_id,expected_program\nfirst,101,MDiv\nsecond,102,MA\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d8_after.join("openapi.yaml"),
+        r#"openapi: "3.1.0"
+info:
+  title: Students API
+  version: "1.0.0"
+paths:
+  /v1/students/{student_id}:
+    get:
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, program, gpa]
+                properties:
+                  id:
+                    type: string
+                  program:
+                    type: string
+                  gpa:
+                    type: number
+"#,
+    )
+    .unwrap();
+
+    let junit_path = d8_after.join("reports/junit.xml");
+    let md_path = d8_after.join("reports/summary.md");
+    let sarif_path = d8_after.join("reports/drift.sarif.json");
+    let exported_oa_path = d8_after.join("reports/exported.openapi.yaml");
+
+    let d9 = d8_after.clone();
+    let jp = junit_path.clone();
+    let mp = md_path.clone();
+    let sp = sarif_path.clone();
+    let eop = exported_oa_path.clone();
+    let csv_p = d8_after.join("rows.csv");
+    let oa_spec_p = d8_after.join("openapi.yaml");
+
+    let send_row_id = tokio::task::spawn_blocking(move || {
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d9)
+            .args(["test", "Lookup Student", "--data"])
+            .arg(&csv_p)
+            .args(["--junit"])
+            .arg(&jp)
+            .args(["--markdown-summary"])
+            .arg(&mp)
+            .args(["--openapi-spec"])
+            .arg(&oa_spec_p)
+            .args(["--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"passed\": 2"))
+            .stdout(predicate::str::contains("\"failed\": 0"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d9)
+            .args(["drift", "--sarif"])
+            .arg(&sp)
+            .args(["--format", "json"])
+            .assert()
+            .success();
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d9)
+            .args(["export", "openapi", "-o"])
+            .arg(&eop)
+            .args(["--title", "CLI Exported", "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"airlocked\": true"));
+
+        let hist = recon_cmd()
+            .args(["--workspace"])
+            .arg(&d9)
+            .args(["history", "--limit", "1", "--format", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let runs: Vec<serde_json::Value> = serde_json::from_slice(&hist).unwrap();
+        let latest_id = runs[0]["id"].as_str().unwrap().to_string();
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d9)
+            .args(["contract", "check-openapi"])
+            .arg(&oa_spec_p)
+            .args([&latest_id, "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"valid\": true"));
+
+        latest_id
+    })
+    .await
+    .unwrap();
+    assert!(!send_row_id.is_empty());
+
+    let junit_xml = std::fs::read_to_string(&junit_path).unwrap();
+    assert!(junit_xml.contains("<testsuites"));
+    assert!(junit_xml.contains("tests=\"2\" failures=\"0\""));
+    assert!(junit_xml.contains("Lookup Student [row 1: first]"));
+    assert!(junit_xml.contains("Lookup Student [row 2: second]"));
+    assert!(junit_xml.contains("[script] checked 101"));
+
+    let md_summary = std::fs::read_to_string(&md_path).unwrap();
+    assert!(md_summary.contains("## Recon API Test Summary"));
+    assert!(md_summary.contains("**Dataset:** `rows.csv`"));
+    assert!(md_summary.contains("Airlock Zero-PII Verified:"));
+
+    let sarif_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    assert_eq!(sarif_json["version"], "2.1.0");
+
+    let exported_oa = std::fs::read_to_string(&exported_oa_path).unwrap();
+    assert!(exported_oa.contains("3.1.0"));
+    assert!(exported_oa.contains("CLI Exported"));
 }

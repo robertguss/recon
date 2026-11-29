@@ -20,6 +20,7 @@ import type {
   MockPack,
   MockStatusResponse,
   OAuth2StatusResponse,
+  OpenApiValidationReport,
   PaginationConfig,
   PaginationReport,
   PkceStartResponse,
@@ -203,6 +204,8 @@ export const reconApi = {
 
   drift: () => apiFetch<{ drift: ThreeWayDriftReport }>('/api/v1/drift'),
 
+  driftSarif: () => apiFetch<Record<string, unknown>>('/api/v1/drift/sarif'),
+
   inferContract: (runId: string, name?: string) =>
     apiFetch<{ document: Record<string, unknown>; yaml: string }>('/api/v1/contracts/infer', {
       method: 'POST',
@@ -213,6 +216,21 @@ export const reconApi = {
     apiFetch<{ report: ContractCheckReport }>('/api/v1/contracts/check', {
       method: 'POST',
       body: JSON.stringify({ yaml, run_id: runId }),
+    }),
+
+  exportOpenApi: (title?: string, version?: string) =>
+    apiFetch<{ spec: Record<string, unknown>; yaml: string; endpoints_count: number }>(
+      '/api/v1/openapi/export',
+      {
+        method: 'POST',
+        body: JSON.stringify({ title, version }),
+      },
+    ),
+
+  checkOpenApi: (specYaml: string, runId: string) =>
+    apiFetch<{ report: OpenApiValidationReport }>('/api/v1/openapi/check', {
+      method: 'POST',
+      body: JSON.stringify({ spec_yaml: specYaml, run_id: runId }),
     }),
 
   exportCapsule: (runId: string) =>

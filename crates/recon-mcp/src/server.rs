@@ -6,7 +6,9 @@ use recon_airlock::{
 };
 use recon_auth::{TokenStore, prepare_request, vault_list_metadata, vault_status};
 use recon_contracts::{
-    compute_three_way_drift, export_capsule, render_capsule_markdown, verify_capsule,
+    compute_three_way_drift, export_capsule, export_openapi_31, parse_openapi_doc,
+    render_capsule_markdown, serialize_openapi_yaml, validate_response_against_openapi,
+    verify_capsule,
 };
 use recon_core::diff::compute_semantic_diff;
 use recon_core::{HeaderEntry, HttpMethod, RequestSpec, ResponseSnapshot, Workspace, template};
@@ -1347,6 +1349,58 @@ async fn call_tool(
                 "oauth_profiles": tokens
             }))
         }
+        "recon_export_openapi" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let runs = load_airlocked_recent_runs(ctx, None, 80).await;
+            let title = args.get("title").and_then(|v| v.as_str());
+            let version = args.get("version").and_then(|v| v.as_str());
+            let spec = export_openapi_31(
+                &ws,
+                &runs,
+                title,
+                version,
+                Some(&ctx.mask_engine),
+                Some(&ctx.mask_config),
+            );
+            let yaml = serialize_openapi_yaml(&spec).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "yaml": yaml,
+                "spec": spec,
+                "airlocked": true
+            }))
+        }
+        "recon_check_openapi" => {
+            let run_id = args
+                .get("run_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing `run_id`".to_string())?;
+            let raw_spec = if let Some(s) = args.get("spec_yaml").and_then(|v| v.as_str()) {
+                s.to_string()
+            } else if let Some(rel) = args.get("spec_path").and_then(|v| v.as_str()) {
+                let target = resolve_scan_path(&ctx.workspace_root, Some(rel));
+                std::fs::read_to_string(&target)
+                    .map_err(|e| format!("failed to read `{}`: {e}", target.display()))?
+            } else {
+                return Err("provide `spec_yaml` or workspace-relative `spec_path`".to_string());
+            };
+            let spec_doc = parse_openapi_doc(&raw_spec).map_err(|e| e.to_string())?;
+            let rec = ctx
+                .flight
+                .get_run(run_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("run `{run_id}` not found"))?;
+            let val: Value = serde_json::from_str(&rec.res_body)
+                .map_err(|e| format!("response is not valid JSON: {e}"))?;
+            let report = validate_response_against_openapi(
+                &spec_doc,
+                &rec.method,
+                &rec.url,
+                rec.status,
+                &val,
+            );
+            Ok(json!({ "report": report }))
+        }
         _ => Err(format!("Unknown tool `{name}`")),
     }
 }
@@ -1679,6 +1733,30 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "recon_export_openapi",
+            "description": "Export workspace .http collections and Airlock-scrubbed Flight Recorder samples as a Zero-PII OpenAPI 3.1 YAML document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "version": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "recon_check_openapi",
+            "description": "Validate a recorded Flight Recorder run response against an OpenAPI 3.0 / 3.1 YAML or JSON schema.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "spec_yaml": { "type": "string" },
+                    "spec_path": { "type": "string" }
+                }
             }
         }
     ])

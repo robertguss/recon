@@ -13,9 +13,10 @@ use recon_auth::{
     vault_add_recipient, vault_delete_secret, vault_list_metadata, vault_set_secret, vault_status,
 };
 use recon_contracts::{
-    BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
-    render_capsule_markdown, replay_capsule, serialize_odcs_yaml, validate_json_against_odcs,
-    verify_capsule,
+    BugCapsule, compute_three_way_drift, export_capsule, export_openapi_31,
+    infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc, render_capsule_markdown,
+    render_drift_sarif, replay_capsule, serialize_odcs_yaml, serialize_openapi_yaml,
+    validate_json_against_odcs, validate_response_against_openapi, verify_capsule,
 };
 use recon_core::codegen::{CodeGenLang, generate_code};
 use recon_core::diff::compute_semantic_diff;
@@ -23,8 +24,8 @@ use recon_core::http_file::serialize_http_file;
 use recon_core::importers::{ImportFormat, import_path, import_str};
 use recon_core::typegen::{TypeGenLang, generate_types};
 use recon_core::{
-    AuthConfig, EnvValue, HeaderEntry, HmacAlgorithm, HmacEncoding, HttpMethod, KeyValue,
-    RequestSpec, Workspace, WorkspaceConfig, template,
+    AssertionResult, AuthConfig, DatasetRow, EnvValue, HeaderEntry, HmacAlgorithm, HmacEncoding,
+    HttpMethod, KeyValue, RequestSpec, Workspace, WorkspaceConfig, load_dataset_file, template,
 };
 use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
 use recon_lab::{
@@ -51,9 +52,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod output;
+mod reporters;
 mod skill;
 
 use output::{ErrorEnvelope, OutputFormat, emit_error};
+use reporters::{TestCaseReport, render_junit_xml, render_markdown_summary};
 
 #[derive(Parser)]
 #[command(
@@ -206,9 +209,18 @@ struct TestArgs {
     /// Target environment.
     #[arg(long)]
     env: Option<String>,
-    /// Optional path to emit JUnit XML test report.
+    /// Optional path to emit assertion-rich JUnit XML test report.
     #[arg(long)]
     junit: Option<PathBuf>,
+    /// Optional path to emit a GitHub Actions Step Summary Markdown report (`-` for stdout).
+    #[arg(long)]
+    markdown_summary: Option<PathBuf>,
+    /// Optional CSV or JSONL dataset file running every request once per row.
+    #[arg(long)]
+    data: Option<PathBuf>,
+    /// Optional OpenAPI 3.0 / 3.1 YAML or JSON specification validated on every response.
+    #[arg(long)]
+    openapi_spec: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -272,6 +284,21 @@ enum ExportSubcommand {
         #[arg(long, default_value = "Response")]
         name: String,
     },
+    /// Export workspace `.http` collections + Airlock-scrubbed examples as an OpenAPI 3.1.0 YAML spec.
+    Openapi {
+        /// Optional output `.yaml` path (prints YAML to stdout when omitted).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Optional OpenAPI `info.title` override.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional OpenAPI `info.version` override.
+        #[arg(long)]
+        version: Option<String>,
+        /// Disable PII Airlock scrubbing of response examples (not recommended).
+        #[arg(long)]
+        no_airlock: bool,
+    },
 }
 
 #[derive(Args)]
@@ -309,6 +336,9 @@ struct DriftArgs {
     /// Exit with code `1` when breaking route or schema drift is detected.
     #[arg(long)]
     fail_on_breaking: bool,
+    /// Emit SARIF 2.1.0 JSON report to `<PATH>` (`-` for stdout).
+    #[arg(long)]
+    sarif: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -334,6 +364,13 @@ enum ContractSubcommand {
     Check {
         /// Path to ODCS v3.2.0 `.yaml` / `.yml` file.
         contract: PathBuf,
+        /// Flight Recorder run ID to validate.
+        run_id: String,
+    },
+    /// Validate a recorded Flight Recorder run against an OpenAPI 3.0 / 3.1 YAML or JSON specification.
+    CheckOpenapi {
+        /// Path to OpenAPI `.yaml` / `.yml` / `.json` file.
+        spec: PathBuf,
         /// Flight Recorder run ID to validate.
         run_id: String,
     },
@@ -835,11 +872,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Send(args) => cmd_send(&cli.workspace, &cli.salt, args, fmt).await,
         Commands::Twin(args) => Box::pin(cmd_twin(&cli.workspace, args, fmt)).await,
         Commands::Diff(args) => cmd_diff(&cli.workspace, args, fmt).await,
-        Commands::Test(args) => cmd_test(&cli.workspace, &cli.salt, args, fmt).await,
+        Commands::Test(args) => Box::pin(cmd_test(&cli.workspace, &cli.salt, args, fmt)).await,
         Commands::History(args) => cmd_history(&cli.workspace, args, fmt).await,
         Commands::Search(args) => cmd_search(&cli.workspace, args, fmt).await,
         Commands::Import(args) => cmd_import(&cli.workspace, args, fmt),
-        Commands::Export(args) => cmd_export(&cli.workspace, args, fmt).await,
+        Commands::Export(args) => cmd_export(&cli.workspace, &cli.salt, args, fmt).await,
         Commands::Airlock(args) => cmd_airlock(&cli.workspace, &cli.salt, args, fmt).await,
         Commands::Scan(args) => cmd_scan(&cli.workspace, args, fmt).await,
         Commands::Drift(args) => cmd_drift(&cli.workspace, args, fmt).await,
@@ -1373,9 +1410,30 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
         mask_cfg.date_shift_days.unwrap_or(30),
     );
 
+    let dataset_rows: Option<Vec<DatasetRow>> = if let Some(data_path) = &args.data {
+        Some(load_dataset_file(data_path)?)
+    } else {
+        None
+    };
+    let dataset_label = args
+        .data
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string);
+
+    let openapi_doc: Option<serde_json::Value> = if let Some(spec_path) = &args.openapi_spec {
+        let raw_spec = std::fs::read_to_string(spec_path)
+            .with_context(|| format!("failed to read `{}`", spec_path.display()))?;
+        Some(parse_openapi_doc(&raw_spec)?)
+    } else {
+        None
+    };
+
     let mut passed_reqs = 0usize;
     let mut failed_reqs = 0usize;
     let mut results = Vec::new();
+    let mut cases: Vec<TestCaseReport> = Vec::new();
 
     for req in &ws.requests {
         if let Some(f) = &args.filter {
@@ -1387,177 +1445,312 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
             }
         }
 
-        let mut effective_req = req.clone();
-        let mut merged_overrides = std::collections::HashMap::new();
-        if let Some(pre) = effective_req
-            .pre_script
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let pre_res = run_pre_script(pre, env, None)?;
-            merged_overrides.extend(pre_res.overrides);
-            for kv in pre_res.extra_headers {
-                effective_req
-                    .headers
-                    .retain(|h| !h.key.eq_ignore_ascii_case(&kv.key));
-                effective_req.headers.push(kv);
-            }
-            for kv in pre_res.extra_query {
-                effective_req.query.retain(|q| q.key != kv.key);
-                effective_req.query.push(kv);
-            }
-        }
-        let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
-
-        let (resolved, taints) = match Box::pin(prepare_request(
-            root,
-            &effective_req,
-            env,
-            &wire,
-            overrides_opt,
-        ))
-        .await
-        {
-            Ok(res) => res,
-            Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
-                failed_reqs += 1;
-                results.push(json!({
-                    "request": effective_req.name,
-                    "passed": false,
-                    "error": format!("Firewall blocked {} violation(s)", violations.len())
-                }));
-                continue;
-            }
-            Err(other) => return Err(other.into()),
-        };
-        let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
-            Ok(c) => c,
-            Err(AirlockError::FirewallBlocked { violations, .. }) => {
-                failed_reqs += 1;
-                results.push(json!({
-                    "request": effective_req.name,
-                    "passed": false,
-                    "error": format!("Firewall blocked {} violation(s)", violations.len())
-                }));
-                continue;
-            }
-            Err(other) => return Err(other.into()),
+        let row_slots: Vec<Option<&DatasetRow>> = match &dataset_rows {
+            Some(rows) => rows.iter().map(Some).collect(),
+            None => vec![None],
         };
 
-        let mut resp = wire.send(cleared, &effective_req.assertions).await?;
-        if let Some(post) = effective_req
-            .post_script
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let post_res = run_post_script(
-                post,
-                &PostScriptResponse {
-                    status: resp.status,
-                    body: &resp.body_text,
-                    headers: &resp.headers,
-                    latency_ms: resp.waterfall.total_ms,
-                },
+        for row_opt in row_slots {
+            let mut effective_req = req.clone();
+            let mut merged_overrides = std::collections::HashMap::new();
+            if let Some(row) = row_opt {
+                for (k, v) in &row.values {
+                    merged_overrides.insert(k.clone(), v.clone());
+                }
+            }
+            let mut script_logs: Vec<String> = Vec::new();
+            if let Some(pre) = effective_req
+                .pre_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let seed_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
+                let pre_res = run_pre_script(pre, env, seed_opt)?;
+                merged_overrides.extend(pre_res.overrides);
+                for kv in pre_res.extra_headers {
+                    effective_req
+                        .headers
+                        .retain(|h| !h.key.eq_ignore_ascii_case(&kv.key));
+                    effective_req.headers.push(kv);
+                }
+                for kv in pre_res.extra_query {
+                    effective_req.query.retain(|q| q.key != kv.key);
+                    effective_req.query.push(kv);
+                }
+                script_logs.extend(pre_res.logs);
+            }
+            let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
+
+            let (resolved, taints) = match Box::pin(prepare_request(
+                root,
+                &effective_req,
                 env,
+                &wire,
                 overrides_opt,
-            )?;
-            resp.assertions.extend(post_res.assertions);
-        }
-        let airlocked = scrub_response_for_ai(
-            &resp.headers,
-            &resp.body_text,
-            &engine,
-            &mask_cfg,
-            &taints,
-            &effective_req.name,
-            None,
-        );
-        let has_assertions = !resp.assertions.is_empty();
-        let req_ok =
-            resp.assertions.iter().all(|a| a.passed) && (has_assertions || resp.status < 400);
-        if req_ok {
-            passed_reqs += 1;
-        } else {
-            failed_reqs += 1;
-        }
+            ))
+            .await
+            {
+                Ok(res) => res,
+                Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+                    failed_reqs += 1;
+                    let err_msg = format!("Firewall blocked {} violation(s)", violations.len());
+                    cases.push(TestCaseReport {
+                        request_name: effective_req.name.clone(),
+                        source_file: effective_req.source_file.clone(),
+                        row_index: row_opt.map(|r| r.index),
+                        row_label: row_opt.and_then(|r| r.label.clone()),
+                        method: effective_req.method.as_str().to_string(),
+                        url: effective_req.url.clone(),
+                        status: 0,
+                        duration_ms: 0.0,
+                        passed: false,
+                        error: Some(err_msg.clone()),
+                        assertions: Vec::new(),
+                        script_logs: Vec::new(),
+                        airlock_verified: true,
+                        airlock_fields_masked: 0,
+                        airlock_secrets_scrubbed: 0,
+                    });
+                    results.push(json!({
+                        "request": effective_req.name,
+                        "row_index": row_opt.map(|r| r.index),
+                        "row_label": row_opt.and_then(|r| r.label.clone()),
+                        "passed": false,
+                        "error": err_msg
+                    }));
+                    continue;
+                }
+                Err(other) => return Err(other.into()),
+            };
+            let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
+                Ok(c) => c,
+                Err(AirlockError::FirewallBlocked { violations, .. }) => {
+                    failed_reqs += 1;
+                    let err_msg = format!("Firewall blocked {} violation(s)", violations.len());
+                    let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
+                    cases.push(TestCaseReport {
+                        request_name: effective_req.name.clone(),
+                        source_file: effective_req.source_file.clone(),
+                        row_index: row_opt.map(|r| r.index),
+                        row_label: row_opt.and_then(|r| r.label.clone()),
+                        method: resolved.method.as_str().to_string(),
+                        url: safe_url,
+                        status: 0,
+                        duration_ms: 0.0,
+                        passed: false,
+                        error: Some(err_msg.clone()),
+                        assertions: Vec::new(),
+                        script_logs: Vec::new(),
+                        airlock_verified: true,
+                        airlock_fields_masked: 0,
+                        airlock_secrets_scrubbed: 0,
+                    });
+                    results.push(json!({
+                        "request": effective_req.name,
+                        "row_index": row_opt.map(|r| r.index),
+                        "row_label": row_opt.and_then(|r| r.label.clone()),
+                        "passed": false,
+                        "error": err_msg
+                    }));
+                    continue;
+                }
+                Err(other) => return Err(other.into()),
+            };
 
-        let _ = flight
-            .record_run(NewRunRecord {
-                actor: ActorKind::Cli,
-                actor_label: "ci".to_string(),
-                request_id: req.id.clone(),
+            let resolved_assertions =
+                template::resolve_assertions(&effective_req.assertions, env, overrides_opt);
+            let mut resp = wire.send(cleared, &resolved_assertions).await?;
+            if let Some(post) = effective_req
+                .post_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let post_res = run_post_script(
+                    post,
+                    &PostScriptResponse {
+                        status: resp.status,
+                        body: &resp.body_text,
+                        headers: &resp.headers,
+                        latency_ms: resp.waterfall.total_ms,
+                    },
+                    env,
+                    overrides_opt,
+                )?;
+                resp.assertions.extend(post_res.assertions);
+                script_logs.extend(post_res.logs);
+            }
+
+            if let Some(spec) = openapi_doc.as_ref() {
+                if resp.body_text.trim().is_empty() {
+                    let oa = validate_response_against_openapi(
+                        spec,
+                        resolved.method.as_str(),
+                        &resp.final_url,
+                        resp.status,
+                        &serde_json::Value::Null,
+                    );
+                    resp.assertions
+                        .push(openapi_assertion_result(&oa, resp.status));
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&resp.body_text) {
+                        Ok(json_val) => {
+                            let oa = validate_response_against_openapi(
+                                spec,
+                                resolved.method.as_str(),
+                                &resp.final_url,
+                                resp.status,
+                                &json_val,
+                            );
+                            resp.assertions
+                                .push(openapi_assertion_result(&oa, resp.status));
+                        }
+                        Err(e) => {
+                            resp.assertions.push(AssertionResult {
+                                assertion: format!(
+                                    "openapi: {} {} ({})",
+                                    resolved.method.as_str(),
+                                    resp.final_url,
+                                    resp.status
+                                ),
+                                passed: false,
+                                detail: format!("response body is not valid JSON: {e}"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let airlocked = scrub_response_for_ai(
+                &resp.headers,
+                &resp.body_text,
+                &engine,
+                &mask_cfg,
+                &taints,
+                &effective_req.name,
+                None,
+            );
+            let safe_url = scrub_text_secrets(&resp.final_url, &taints).0;
+            let script_logs_safe: Vec<String> = script_logs
+                .into_iter()
+                .map(|l| scrub_text_secrets(&l, &taints).0)
+                .collect();
+
+            let has_assertions = !resp.assertions.is_empty();
+            let req_ok =
+                resp.assertions.iter().all(|a| a.passed) && (has_assertions || resp.status < 400);
+            if req_ok {
+                passed_reqs += 1;
+            } else {
+                failed_reqs += 1;
+            }
+
+            cases.push(TestCaseReport {
                 request_name: req.name.clone(),
-                env_name: env_name.clone(),
+                source_file: req.source_file.clone(),
+                row_index: row_opt.map(|r| r.index),
+                row_label: row_opt.and_then(|r| r.label.clone()),
                 method: resolved.method.as_str().to_string(),
-                url: scrub_text_secrets(&resp.final_url, &taints).0,
+                url: safe_url.clone(),
                 status: resp.status,
-                protocol: resp.protocol,
-                waterfall: resp.waterfall,
-                tls: resp.tls,
-                req_headers: resolved.headers,
-                req_body: String::new(),
-                res_headers: resp.headers,
-                res_body: resp.body_text,
-                wire_bytes: resp.wire_bytes,
-                decoded_bytes: resp.decoded_bytes,
+                duration_ms: resp.waterfall.total_ms,
+                passed: req_ok,
+                error: None,
                 assertions: resp.assertions.clone(),
-                airlock_receipt: airlocked.receipt,
-            })
-            .await?;
+                script_logs: script_logs_safe.clone(),
+                airlock_verified: airlocked.receipt.verified_zero_leak,
+                airlock_fields_masked: airlocked.receipt.fields_masked,
+                airlock_secrets_scrubbed: airlocked.receipt.secrets_scrubbed,
+            });
 
-        results.push(json!({
-            "request": req.name,
-            "status": resp.status,
-            "passed": req_ok,
-            "assertions": resp.assertions
-        }));
+            let _ = flight
+                .record_run(NewRunRecord {
+                    actor: ActorKind::Cli,
+                    actor_label: "ci".to_string(),
+                    request_id: req.id.clone(),
+                    request_name: req.name.clone(),
+                    env_name: env_name.clone(),
+                    method: resolved.method.as_str().to_string(),
+                    url: safe_url,
+                    status: resp.status,
+                    protocol: resp.protocol,
+                    waterfall: resp.waterfall,
+                    tls: resp.tls,
+                    req_headers: resolved.headers,
+                    req_body: String::new(),
+                    res_headers: resp.headers,
+                    res_body: resp.body_text,
+                    wire_bytes: resp.wire_bytes,
+                    decoded_bytes: resp.decoded_bytes,
+                    assertions: resp.assertions.clone(),
+                    airlock_receipt: airlocked.receipt,
+                })
+                .await?;
+
+            results.push(json!({
+                "request": req.name,
+                "row_index": row_opt.map(|r| r.index),
+                "row_label": row_opt.and_then(|r| r.label.clone()),
+                "status": resp.status,
+                "passed": req_ok,
+                "assertions": resp.assertions,
+                "script_logs": script_logs_safe
+            }));
+        }
     }
 
     flight.close().await?;
 
     if let Some(junit_path) = args.junit {
-        let mut xml = format!(
-            "<testsuite name=\"recon\" tests=\"{}\" failures=\"{}\">\n",
-            passed_reqs + failed_reqs,
-            failed_reqs
-        );
-        for r in &results {
-            let name = r["request"].as_str().unwrap_or("request");
-            if r["passed"].as_bool().unwrap_or(false) {
-                xml.push_str(&format!("  <testcase name=\"{name}\" />\n"));
-            } else {
-                let err = r["error"].as_str().unwrap_or("assertion failed");
-                xml.push_str(&format!(
-                    "  <testcase name=\"{name}\"><failure message=\"{err}\" /></testcase>\n"
-                ));
-            }
+        if let Some(parent) = junit_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
-        xml.push_str("</testsuite>\n");
+        let xml = render_junit_xml(&ws.config.name, &cases);
         std::fs::write(junit_path, xml)?;
     }
 
-    match fmt {
-        OutputFormat::Json | OutputFormat::Agent => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "passed": passed_reqs,
-                    "failed": failed_reqs,
-                    "results": results
-                }))?
-            );
-        }
-        OutputFormat::Human | OutputFormat::Auto => {
-            for r in &results {
-                let ok = r["passed"].as_bool().unwrap_or(false);
-                let mark = if ok {
-                    "PASS".green().bold().to_string()
-                } else {
-                    "FAIL".red().bold().to_string()
-                };
-                println!("[{mark}] {}", r["request"].as_str().unwrap_or(""));
+    let md_stdout = if let Some(md_path) = &args.markdown_summary {
+        let md = render_markdown_summary(&env_name, &cases, dataset_label.as_deref());
+        if md_path.as_os_str() == "-" {
+            println!("{md}");
+            true
+        } else {
+            if let Some(parent) = md_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
-            println!("{passed_reqs} passed, {failed_reqs} failed");
+            std::fs::write(md_path, md)?;
+            false
+        }
+    } else {
+        false
+    };
+
+    if !md_stdout {
+        match fmt {
+            OutputFormat::Json | OutputFormat::Agent => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "passed": passed_reqs,
+                        "failed": failed_reqs,
+                        "results": results
+                    }))?
+                );
+            }
+            OutputFormat::Human | OutputFormat::Auto => {
+                for c in &cases {
+                    let mark = if c.passed {
+                        "PASS".green().bold().to_string()
+                    } else {
+                        "FAIL".red().bold().to_string()
+                    };
+                    println!("[{mark}] {}", c.display_name());
+                }
+                println!("{passed_reqs} passed, {failed_reqs} failed");
+            }
         }
     }
 
@@ -1566,6 +1759,41 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
     } else {
         ExitCode::from(1)
     })
+}
+
+fn openapi_assertion_result(
+    report: &recon_contracts::OpenApiValidationReport,
+    status: u16,
+) -> AssertionResult {
+    let target = format!(
+        "openapi: {} {} -> {}",
+        report
+            .matched_method
+            .as_deref()
+            .unwrap_or("request")
+            .to_ascii_uppercase(),
+        report.matched_path.as_deref().unwrap_or("-"),
+        report
+            .matched_status
+            .as_deref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| status.to_string())
+    );
+    let detail = if report.valid {
+        "OpenAPI schema valid".to_string()
+    } else {
+        report
+            .violations
+            .iter()
+            .map(|v| format!("{} ({}): {}", v.json_path, v.code, v.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    AssertionResult {
+        assertion: target,
+        passed: report.valid,
+        detail,
+    }
 }
 
 async fn cmd_history(root: &Path, args: HistoryArgs, fmt: OutputFormat) -> Result<ExitCode> {
@@ -1669,7 +1897,12 @@ fn cmd_import(root: &Path, args: ImportArgs, fmt: OutputFormat) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_export(root: &Path, args: ExportArgs, _fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_export(
+    root: &Path,
+    salt: &str,
+    args: ExportArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root)?;
     match args.kind {
         ExportSubcommand::Code { request, lang, env } => {
@@ -1692,6 +1925,52 @@ async fn cmd_export(root: &Path, args: ExportArgs, _fmt: OutputFormat) -> Result
                 serde_json::from_str(&rec.res_body).context("response body is not valid JSON")?;
             let type_lang = TypeGenLang::parse(&lang)?;
             println!("{}", generate_types(&val, &name, type_lang));
+        }
+        ExportSubcommand::Openapi {
+            output,
+            title,
+            version,
+            no_airlock,
+        } => {
+            let runs = load_recent_full_runs_cli(&ws, 80).await?;
+            let mask_cfg = load_mask_config(&ws);
+            let engine = MaskEngine::new(
+                salt,
+                mask_cfg.email_domain.as_deref(),
+                mask_cfg.date_shift_days.unwrap_or(30),
+            );
+            let spec = export_openapi_31(
+                &ws,
+                &runs,
+                title.as_deref(),
+                version.as_deref(),
+                (!no_airlock).then_some(&engine),
+                (!no_airlock).then_some(&mask_cfg),
+            );
+            let yaml = serialize_openapi_yaml(&spec)?;
+            if let Some(dst) = output {
+                if let Some(parent) = dst.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dst, &yaml)?;
+            }
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "spec": spec,
+                            "yaml": yaml,
+                            "airlocked": !no_airlock,
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    print!("{yaml}");
+                }
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1837,26 +2116,47 @@ async fn cmd_drift(root: &Path, args: DriftArgs, fmt: OutputFormat) -> Result<Ex
     let runs = load_recent_full_runs_cli(&ws, 40).await?;
     let report = compute_three_way_drift(Some(&scan), &ws, &runs);
 
-    match fmt {
-        OutputFormat::Json | OutputFormat::Agent => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        OutputFormat::Human | OutputFormat::Auto => {
-            println!(
-                "Three-Way Drift Radar: {} breaking, {} rename(s), {} warning(s)",
-                report.breaking_count, report.rename_count, report.warning_count
-            );
-            for rd in &report.route_drifts {
-                println!(
-                    "  [ROUTE {:?}] {} {} — {}",
-                    rd.severity, rd.method, rd.path, rd.message
-                );
+    let sarif_stdout = if let Some(sarif_path) = &args.sarif {
+        let sarif = render_drift_sarif(&report, env!("CARGO_PKG_VERSION"));
+        let sarif_str = serde_json::to_string_pretty(&sarif)?;
+        if sarif_path.as_os_str() == "-" {
+            println!("{sarif_str}");
+            true
+        } else {
+            if let Some(parent) = sarif_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
-            for fd in &report.field_drifts {
+            std::fs::write(sarif_path, sarif_str)?;
+            false
+        }
+    } else {
+        false
+    };
+
+    if !sarif_stdout {
+        match fmt {
+            OutputFormat::Json | OutputFormat::Agent => {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            OutputFormat::Human | OutputFormat::Auto => {
                 println!(
-                    "  [FIELD {:?}] {} ({}) — {}",
-                    fd.severity, fd.endpoint, fd.field_path, fd.message
+                    "Three-Way Drift Radar: {} breaking, {} rename(s), {} warning(s)",
+                    report.breaking_count, report.rename_count, report.warning_count
                 );
+                for rd in &report.route_drifts {
+                    println!(
+                        "  [ROUTE {:?}] {} {} — {}",
+                        rd.severity, rd.method, rd.path, rd.message
+                    );
+                }
+                for fd in &report.field_drifts {
+                    println!(
+                        "  [FIELD {:?}] {} ({}) — {}",
+                        fd.severity, fd.endpoint, fd.field_path, fd.message
+                    );
+                }
             }
         }
     }
@@ -1949,6 +2249,60 @@ async fn cmd_contract(root: &Path, args: ContractArgs, fmt: OutputFormat) -> Res
                     );
                     for v in &report.violations {
                         println!("  [{}] {}: {}", v.code, v.column, v.message);
+                    }
+                }
+            }
+
+            Ok(if report.valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        ContractSubcommand::CheckOpenapi { spec, run_id } => {
+            let raw_spec = std::fs::read_to_string(&spec)
+                .with_context(|| format!("failed to read `{}`", spec.display()))?;
+            let spec_doc = parse_openapi_doc(&raw_spec)?;
+            let flight = FlightStore::open(ws.flight_db_path())?;
+            let rec = flight
+                .get_run(&run_id)
+                .await?
+                .with_context(|| format!("run `{run_id}` not found"))?;
+            flight.close().await?;
+
+            let val: serde_json::Value =
+                serde_json::from_str(&rec.res_body).context("response body is not valid JSON")?;
+            let report = validate_response_against_openapi(
+                &spec_doc,
+                &rec.method,
+                &rec.url,
+                rec.status,
+                &val,
+            );
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "OpenAPI check ({} {} -> {}): {} ({} violation(s))",
+                        rec.method,
+                        report.matched_path.as_deref().unwrap_or(&rec.url),
+                        report
+                            .matched_status
+                            .as_deref()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| rec.status.to_string()),
+                        if report.valid {
+                            "VALID".green().bold().to_string()
+                        } else {
+                            "INVALID".red().bold().to_string()
+                        },
+                        report.violations.len()
+                    );
+                    for v in &report.violations {
+                        println!("  [{}] {}: {}", v.code, v.json_path, v.message);
                     }
                 }
             }

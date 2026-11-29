@@ -2614,6 +2614,7 @@ dependencies = [
  "recon-flight",
  "recon-scan",
  "recon-wire",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml_ng",

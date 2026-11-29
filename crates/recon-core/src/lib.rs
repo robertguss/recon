@@ -6,6 +6,7 @@
 
 pub mod assertions;
 pub mod codegen;
+pub mod dataset;
 pub mod diff;
 pub mod error;
 pub mod http_file;
@@ -15,6 +16,8 @@ pub mod jwt;
 pub mod model;
 pub mod template;
 pub mod typegen;
+
+pub use dataset::{DatasetFormat, DatasetRow, load_dataset_file, parse_dataset_str};
 
 pub use error::{CoreError, Result};
 pub use model::{

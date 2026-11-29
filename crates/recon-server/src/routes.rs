@@ -19,9 +19,10 @@ use recon_auth::{
     vault_set_secret, vault_status,
 };
 use recon_contracts::{
-    BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
-    render_capsule_markdown, replay_capsule, serialize_odcs_yaml, validate_json_against_odcs,
-    verify_capsule,
+    BugCapsule, compute_three_way_drift, export_capsule, export_openapi_31,
+    infer_odcs_from_samples, parse_odcs_yaml, parse_openapi_doc, render_capsule_markdown,
+    render_drift_sarif, replay_capsule, serialize_odcs_yaml, serialize_openapi_yaml,
+    validate_json_against_odcs, validate_response_against_openapi, verify_capsule,
 };
 use recon_core::codegen::{CodeGenLang, generate_code};
 use recon_core::diff::compute_semantic_diff;
@@ -1020,6 +1021,82 @@ pub async fn get_drift_report_handler(State(state): State<ServerState>) -> ApiRe
     let runs = load_recent_full_runs(&state, 40).await?;
     let report = compute_three_way_drift(Some(&scan), &ws, &runs);
     Ok(Json(json!({ "drift": report })))
+}
+
+pub async fn get_drift_sarif_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let scan = get_or_scan_repo(&state).await?;
+    let ws = load_workspace(&state)?;
+    let runs = load_recent_full_runs(&state, 40).await?;
+    let report = compute_three_way_drift(Some(&scan), &ws, &runs);
+    Ok(Json(render_drift_sarif(&report, env!("CARGO_PKG_VERSION"))))
+}
+
+#[derive(Deserialize)]
+pub struct ExportOpenApiBody {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+pub async fn export_openapi_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ExportOpenApiBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let runs = load_recent_full_runs(&state, 80).await?;
+    let spec = export_openapi_31(
+        &ws,
+        &runs,
+        payload.title.as_deref(),
+        payload.version.as_deref(),
+        Some(&state.mask_engine),
+        Some(&state.mask_config),
+    );
+    let yaml = serialize_openapi_yaml(&spec).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let endpoints_count = spec["paths"]
+        .as_object()
+        .map(|paths| {
+            paths
+                .values()
+                .filter_map(Value::as_object)
+                .map(serde_json::Map::len)
+                .sum::<usize>()
+        })
+        .unwrap_or(0);
+    Ok(Json(json!({
+        "spec": spec,
+        "yaml": yaml,
+        "endpoints_count": endpoints_count,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CheckOpenApiBody {
+    pub spec_yaml: String,
+    pub run_id: String,
+}
+
+pub async fn check_openapi_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<CheckOpenApiBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let spec = parse_openapi_doc(&payload.spec_yaml)
+        .map_err(|e| ApiError::BadRequest(format!("invalid OpenAPI spec: {e}")))?;
+    let rec = state
+        .flight
+        .get_run(&payload.run_id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("run `{}` not found", payload.run_id)))?;
+    let val: Value = serde_json::from_str(&rec.res_body)
+        .map_err(|e| ApiError::BadRequest(format!("response is not valid JSON: {e}")))?;
+    let report = validate_response_against_openapi(&spec, &rec.method, &rec.url, rec.status, &val);
+    Ok(Json(json!({ "report": report })))
 }
 
 #[derive(Deserialize)]

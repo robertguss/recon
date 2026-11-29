@@ -834,3 +834,17 @@ export interface PkceStatusResponse {
   token?: TokenMeta | null;
   error?: string | null;
 }
+
+export interface OpenApiViolation {
+  json_path: string;
+  code: string;
+  message: string;
+}
+
+export interface OpenApiValidationReport {
+  valid: boolean;
+  matched_path?: string | null;
+  matched_method?: string | null;
+  matched_status?: string | null;
+  violations: OpenApiViolation[];
+}

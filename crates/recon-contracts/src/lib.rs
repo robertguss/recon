@@ -6,6 +6,8 @@ pub mod capsule;
 pub mod drift;
 pub mod error;
 pub mod odcs;
+pub mod openapi;
+pub mod sarif;
 
 pub use capsule::{
     BugCapsule, CAPSULE_SCHEMA_VERSION, CapsuleReplayResult, CapsuleVerification, export_capsule,
@@ -22,3 +24,8 @@ pub use odcs::{
     OdcsSchemaObject, infer_odcs_from_samples, parse_odcs_yaml, serialize_odcs_yaml,
     validate_json_against_odcs,
 };
+pub use openapi::{
+    OpenApiValidationReport, OpenApiViolation, export_openapi_31, infer_json_schema,
+    parse_openapi_doc, serialize_openapi_yaml, validate_response_against_openapi,
+};
+pub use sarif::{SARIF_SCHEMA_URL, render_drift_sarif};

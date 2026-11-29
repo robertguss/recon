@@ -213,6 +213,7 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/v1/scan", post(routes::scan_codebase_handler))
         .route("/api/v1/routes", get(routes::list_code_routes_handler))
         .route("/api/v1/drift", get(routes::get_drift_report_handler))
+        .route("/api/v1/drift/sarif", get(routes::get_drift_sarif_handler))
         .route(
             "/api/v1/contracts/infer",
             post(routes::infer_contract_handler),
@@ -221,6 +222,11 @@ pub fn build_router(state: ServerState) -> Router {
             "/api/v1/contracts/check",
             post(routes::check_contract_handler),
         )
+        .route(
+            "/api/v1/openapi/export",
+            post(routes::export_openapi_handler),
+        )
+        .route("/api/v1/openapi/check", post(routes::check_openapi_handler))
         .route(
             "/api/v1/capsules/export",
             post(routes::export_capsule_handler),

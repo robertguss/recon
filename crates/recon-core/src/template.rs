@@ -1,7 +1,7 @@
 use crate::error::{CoreError, Result};
 use crate::model::{
-    ApiKeyLocation, AuthConfig, BodySpec, EnvValue, EnvironmentSpec, HeaderEntry, RequestSpec,
-    ResolvedRequest, TaintOrigin, TaintSpan,
+    ApiKeyLocation, AssertionSpec, AuthConfig, BodySpec, EnvValue, EnvironmentSpec, HeaderEntry,
+    RequestSpec, ResolvedRequest, TaintOrigin, TaintSpan,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -336,6 +336,61 @@ pub fn resolve_request(
         },
         taints,
     ))
+}
+
+/// Expands non-secret `{{variables}}` from `overrides` and plain `env` values inside assertions.
+#[must_use]
+pub fn resolve_assertions(
+    assertions: &[AssertionSpec],
+    env: Option<&EnvironmentSpec>,
+    overrides: Option<&std::collections::HashMap<String, String>>,
+) -> Vec<AssertionSpec> {
+    let expand = |raw: &str| expand_non_secret(raw, env, overrides);
+    assertions
+        .iter()
+        .map(|a| match a {
+            AssertionSpec::StatusEquals(s) => AssertionSpec::StatusEquals(*s),
+            AssertionSpec::StatusInRange { min, max } => AssertionSpec::StatusInRange {
+                min: *min,
+                max: *max,
+            },
+            AssertionSpec::HeaderPresent(h) => AssertionSpec::HeaderPresent(expand(h)),
+            AssertionSpec::HeaderEquals { name, expected } => AssertionSpec::HeaderEquals {
+                name: expand(name),
+                expected: expand(expected),
+            },
+            AssertionSpec::JsonPathEquals { path, expected } => AssertionSpec::JsonPathEquals {
+                path: expand(path),
+                expected: expand(expected),
+            },
+            AssertionSpec::JsonPathExists(p) => AssertionSpec::JsonPathExists(expand(p)),
+            AssertionSpec::LatencyUnderMs(ms) => AssertionSpec::LatencyUnderMs(*ms),
+            AssertionSpec::BodyContains(sub) => AssertionSpec::BodyContains(expand(sub)),
+        })
+        .collect()
+}
+
+fn expand_non_secret(
+    input: &str,
+    env: Option<&EnvironmentSpec>,
+    overrides: Option<&std::collections::HashMap<String, String>>,
+) -> String {
+    template_regex()
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            let key = &caps[1];
+            if let Some(map) = overrides
+                && let Some(val) = map.get(key)
+            {
+                return val.clone();
+            }
+            if let Some(env_spec) = env
+                && let Some(EnvValue::Plain(v)) = env_spec.variables.get(key)
+            {
+                return v.clone();
+            }
+            caps[0].to_string()
+        })
+        .into_owned()
 }
 
 fn has_header(headers: &[HeaderEntry], name: &str) -> bool {

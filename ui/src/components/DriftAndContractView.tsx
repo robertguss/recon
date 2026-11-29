@@ -12,6 +12,7 @@ import {
 import { reconApi } from '../api/client';
 import type {
   ContractCheckReport,
+  OpenApiValidationReport,
   RunRecord,
   ThreeWayDriftReport,
 } from '../types';
@@ -33,10 +34,16 @@ export function DriftAndContractView({
   onRefreshDrift,
 }: DriftAndContractViewProps) {
   const [refreshing, setRefreshing] = useState(false);
+  const [sarifCopied, setSarifCopied] = useState(false);
   const [odcsYaml, setOdcsYaml] = useState<string>('');
   const [inferBusy, setInferBusy] = useState(false);
   const [checkReport, setCheckReport] = useState<ContractCheckReport | null>(null);
   const [copied, setCopied] = useState(false);
+  const [openApiYaml, setOpenApiYaml] = useState<string>('');
+  const [openApiBusy, setOpenApiBusy] = useState(false);
+  const [openApiEndpointsCount, setOpenApiEndpointsCount] = useState<number | null>(null);
+  const [openApiReport, setOpenApiReport] = useState<OpenApiValidationReport | null>(null);
+  const [openApiCopied, setOpenApiCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleRefresh = async () => {
@@ -49,6 +56,51 @@ export function DriftAndContractView({
     } finally {
       setRefreshing(false);
     }
+  };
+
+  const handleCopySarif = async () => {
+    setError(null);
+    try {
+      const sarif = await reconApi.driftSarif();
+      await navigator.clipboard.writeText(JSON.stringify(sarif, null, 2));
+      setSarifCopied(true);
+      setTimeout(() => setSarifCopied(false), 1800);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleExportOpenApi = async () => {
+    setOpenApiBusy(true);
+    setError(null);
+    setOpenApiReport(null);
+    try {
+      const res = await reconApi.exportOpenApi();
+      setOpenApiYaml(res.yaml);
+      setOpenApiEndpointsCount(res.endpoints_count);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setOpenApiBusy(false);
+    }
+  };
+
+  const handleCheckOpenApi = async () => {
+    if (!activeRun || !openApiYaml.trim()) return;
+    setError(null);
+    try {
+      const res = await reconApi.checkOpenApi(openApiYaml, activeRun.id);
+      setOpenApiReport(res.report);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const copyOpenApiYaml = () => {
+    if (!openApiYaml) return;
+    void navigator.clipboard.writeText(openApiYaml);
+    setOpenApiCopied(true);
+    setTimeout(() => setOpenApiCopied(false), 1800);
   };
 
   const handleInfer = async () => {
@@ -124,20 +176,36 @@ export function DriftAndContractView({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleRefresh()}
-          disabled={refreshing}
-          className="flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] cursor-pointer hover:opacity-90 disabled:opacity-50"
-          style={{
-            background: 'var(--bg-canvas)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
-          <span>{refreshing ? 'Scanning…' : 'Refresh Drift'}</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleCopySarif()}
+            className="flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] cursor-pointer hover:opacity-90"
+            style={{
+              background: 'var(--bg-canvas)',
+              borderColor: 'var(--border-subtle)',
+              color: sarifCopied ? 'var(--success)' : 'var(--text-secondary)',
+            }}
+          >
+            <Copy className="h-3 w-3" />
+            <span>{sarifCopied ? 'Copied SARIF' : 'Copy SARIF'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={refreshing}
+            className="flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] cursor-pointer hover:opacity-90 disabled:opacity-50"
+            style={{
+              background: 'var(--bg-canvas)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
+            <span>{refreshing ? 'Scanning…' : 'Refresh Drift'}</span>
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -336,6 +404,117 @@ export function DriftAndContractView({
             {odcsYaml}
           </pre>
         )}
+      </div>
+
+      {/* OpenAPI 3.1 Bi-Directional Sync & Live Validation */}
+      <div
+        className="rounded-md border p-3 space-y-2.5"
+        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="font-semibold flex items-center gap-1.5">
+              <FileCode2 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+              <span>OpenAPI 3.1 Sync &amp; Live Schema Validation</span>
+              {openApiEndpointsCount !== null && (
+                <span
+                  className="mono rounded px-1.5 py-0.5 text-[10px]"
+                  style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}
+                >
+                  {openApiEndpointsCount} endpoint(s)
+                </span>
+              )}
+            </div>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Export Zero-PII OpenAPI 3.1 YAML from `.http` + Flight Recorder or paste a spec to validate this run.
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={openApiBusy}
+              onClick={() => void handleExportOpenApi()}
+              className="rounded px-2.5 py-1 text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
+              style={{ background: 'var(--accent)', color: '#fff' }}
+            >
+              {openApiBusy ? 'Exporting…' : 'Export OpenAPI 3.1 YAML'}
+            </button>
+            {openApiYaml.trim() && (
+              <>
+                <button
+                  type="button"
+                  disabled={!activeRun}
+                  onClick={() => void handleCheckOpenApi()}
+                  className="rounded border px-2 py-1 text-[11px] cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--airlock)',
+                  }}
+                >
+                  Validate Active Run
+                </button>
+                <button
+                  type="button"
+                  onClick={copyOpenApiYaml}
+                  className="flex items-center gap-1 rounded border px-2 py-1 text-[11px] cursor-pointer"
+                  style={{
+                    background: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>{openApiCopied ? 'Copied' : 'Copy YAML'}</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {openApiReport && (
+          <div
+            className="rounded border px-2.5 py-2 text-[11.5px] space-y-1"
+            style={{
+              background: openApiReport.valid ? 'var(--success-soft)' : 'var(--danger-soft)',
+              borderColor: openApiReport.valid ? 'rgba(70,167,88,0.4)' : 'var(--danger)',
+              color: openApiReport.valid ? 'var(--success)' : 'var(--danger)',
+            }}
+          >
+            <div className="flex items-center gap-1.5 font-medium">
+              {openApiReport.valid ? (
+                <CheckCircle2 className="h-3.5 w-3.5" />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {openApiReport.valid
+                  ? `OpenAPI Valid (${openApiReport.matched_method?.toUpperCase() ?? ''} ${openApiReport.matched_path ?? ''} -> ${openApiReport.matched_status ?? ''})`
+                  : `${openApiReport.violations.length} OpenAPI schema violation(s)`}
+              </span>
+            </div>
+            {!openApiReport.valid &&
+              openApiReport.violations.map((v, i) => (
+                <div key={`oav-${i}`} className="mono text-[11px] pl-5">
+                  [{v.code}] {v.json_path}: {v.message}
+                </div>
+              ))}
+          </div>
+        )}
+
+        <textarea
+          value={openApiYaml}
+          onChange={(e) => setOpenApiYaml(e.target.value)}
+          placeholder="Click 'Export OpenAPI 3.1 YAML' or paste an OpenAPI 3.0 / 3.1 YAML/JSON specification to validate responses…"
+          rows={openApiYaml ? 10 : 3}
+          className="mono w-full rounded border p-2.5 text-[11px] outline-none resize-y"
+          style={{
+            background: 'var(--bg-canvas)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)',
+          }}
+        />
       </div>
     </div>
   );

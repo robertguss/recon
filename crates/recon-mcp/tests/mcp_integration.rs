@@ -203,7 +203,7 @@ pub fn routes() -> Router {
             .contains("E_AGENT_POLICY_DENIED")
     );
 
-    // 4. Phase 3, 4 & 5 MCP checks: tools/list == 21, load caps & policy, paginate airlock, mock export Zero-PII, flow run, Zero-Plaintext vault/auth
+    // 4. Phase 3, 4, 5 & 7 MCP checks: tools/list == 23, load caps & policy, paginate airlock, mock export Zero-PII, flow run, Zero-Plaintext vault/auth, OpenAPI 3.1
     let list_req = json!({ "jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {} });
     cli_w
         .write_all(format!("{list_req}\n").as_bytes())
@@ -212,7 +212,7 @@ pub fn routes() -> Router {
     cli_w.flush().await.unwrap();
     let list_line = lines.next_line().await.unwrap().unwrap();
     let list_val: Value = serde_json::from_str(&list_line).unwrap();
-    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 23);
 
     // Reject total_requests > 500
     let over_cap = json!({
@@ -682,6 +682,64 @@ message HelloRes { string greeting = 1; }
     assert!(
         !send_script_line.contains("clara.realstudent@school.edu"),
         "raw PII leaked into MCP script_logs/captured_vars: {send_script_line}"
+    );
+
+    // Phase 7: recon_export_openapi & recon_check_openapi behind PII Airlock
+    let oa_export_req = json!({
+        "jsonrpc": "2.0",
+        "id": 58,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_export_openapi",
+            "arguments": { "title": "MCP Exported API", "version": "1.2.3" }
+        }
+    });
+    cli_w
+        .write_all(format!("{oa_export_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let oa_export_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!oa_export_line.contains("Clara Realstudent"));
+    assert!(!oa_export_line.contains("clara.realstudent@school.edu"));
+    assert!(!oa_export_line.contains("secretcookie"));
+    let oa_export_val: Value = serde_json::from_str(&oa_export_line).unwrap();
+    assert_eq!(oa_export_val["result"]["isError"], false);
+    let oa_inner: Value = serde_json::from_str(
+        oa_export_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(oa_inner["spec"]["openapi"], "3.1.0");
+    assert_eq!(oa_inner["spec"]["info"]["title"], "MCP Exported API");
+    let oa_yaml = oa_inner["yaml"].as_str().unwrap().to_string();
+
+    let oa_check_req = json!({
+        "jsonrpc": "2.0",
+        "id": 59,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_check_openapi",
+            "arguments": {
+                "run_id": recorded.id,
+                "spec_yaml": oa_yaml
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{oa_check_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let oa_check_line = lines.next_line().await.unwrap().unwrap();
+    let oa_check_val: Value = serde_json::from_str(&oa_check_line).unwrap();
+    assert_eq!(
+        oa_check_val["result"]["isError"], false,
+        "recon_check_openapi failed: {oa_check_line}"
+    );
+    assert!(
+        oa_check_line.contains("\\\"valid\\\": true") || oa_check_line.contains("\"valid\": true")
     );
 
     cli_w.shutdown().await.unwrap();
