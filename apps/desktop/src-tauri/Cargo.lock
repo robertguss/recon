@@ -4124,6 +4124,7 @@ dependencies = [
 name = "recon-proto"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "flate2",
@@ -4134,6 +4135,7 @@ dependencies = [
  "hyper-util",
  "prost",
  "prost-reflect",
+ "prost-types",
  "protox",
  "recon-airlock",
  "recon-auth",

@@ -233,6 +233,9 @@ pub struct LedgerVerification {
     pub head_hash: String,
 }
 
+/// Stored binary response payload `(content_type, raw_bytes)`.
+pub type RunBlob = (Option<String>, Vec<u8>);
+
 enum DbCmd {
     RecordRun(Box<NewRunRecord>, oneshot::Sender<Result<RunRecord>>),
     ListRuns(FlightQuery, oneshot::Sender<Result<Vec<RunSummary>>>),
@@ -257,6 +260,8 @@ enum DbCmd {
     RemoveVolatileIgnore(i64, oneshot::Sender<Result<bool>>),
     VerifyLedger(oneshot::Sender<Result<LedgerVerification>>),
     LatestSeq(oneshot::Sender<Result<i64>>),
+    StoreRunBlob(String, Option<String>, Vec<u8>, oneshot::Sender<Result<()>>),
+    GetRunBlob(String, oneshot::Sender<Result<Option<RunBlob>>>),
     Shutdown(oneshot::Sender<Result<()>>),
 }
 
@@ -329,6 +334,17 @@ impl FlightStore {
                         }
                         DbCmd::LatestSeq(reply) => {
                             let _ = reply.send(handle_latest_seq(&conn));
+                        }
+                        DbCmd::StoreRunBlob(run_id, content_type, data, reply) => {
+                            let _ = reply.send(handle_store_run_blob(
+                                &conn,
+                                &run_id,
+                                content_type.as_deref(),
+                                &data,
+                            ));
+                        }
+                        DbCmd::GetRunBlob(run_id, reply) => {
+                            let _ = reply.send(handle_get_run_blob(&conn, &run_id));
                         }
                         DbCmd::Shutdown(reply) => {
                             let res = conn
@@ -439,6 +455,24 @@ impl FlightStore {
     /// Reads the latest `seq` number (cheap cross-process WAL change check).
     pub async fn latest_seq(&self) -> Result<i64> {
         self.call(DbCmd::LatestSeq).await
+    }
+
+    /// Stores raw binary response bytes linked to an existing Flight Recorder `run_id`.
+    pub async fn store_run_blob(
+        &self,
+        run_id: &str,
+        content_type: Option<String>,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let rid = run_id.to_string();
+        self.call(|reply| DbCmd::StoreRunBlob(rid, content_type, data, reply))
+            .await
+    }
+
+    /// Retrieves stored binary response `(content_type, bytes)` for `run_id`.
+    pub async fn get_run_blob(&self, run_id: &str) -> Result<Option<RunBlob>> {
+        let rid = run_id.to_string();
+        self.call(|reply| DbCmd::GetRunBlob(rid, reply)).await
     }
 
     /// Flushes WAL cleanly and shuts down the background DB worker.
@@ -962,4 +996,27 @@ fn compute_entry_hash(
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+fn handle_store_run_blob(
+    conn: &Connection,
+    run_id: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO run_blobs (run_id, content_type, data) VALUES (?1, ?2, ?3)",
+        params![run_id, content_type, data],
+    )?;
+    Ok(())
+}
+
+fn handle_get_run_blob(conn: &Connection, run_id: &str) -> Result<Option<RunBlob>> {
+    conn.query_row(
+        "SELECT content_type, data FROM run_blobs WHERE run_id = ?1",
+        params![run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(FlightError::from)
 }

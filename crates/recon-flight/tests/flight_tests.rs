@@ -89,5 +89,18 @@ async fn fts5_search_and_sha256_tamper_detection() {
     let tampered = store2.verify_ledger().await.unwrap();
     assert!(!tampered.valid);
     assert_eq!(tampered.first_broken_id.as_deref(), Some(r1.id.as_str()));
+
+    store2
+        .store_run_blob(
+            &r2.id,
+            Some("image/png".to_string()),
+            vec![0x89, 0x50, 0x4E, 0x47],
+        )
+        .await
+        .unwrap();
+    let blob = store2.get_run_blob(&r2.id).await.unwrap().unwrap();
+    assert_eq!(blob.0.as_deref(), Some("image/png"));
+    assert_eq!(blob.1, vec![0x89, 0x50, 0x4E, 0x47]);
+
     store2.close().await.unwrap();
 }

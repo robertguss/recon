@@ -1,5 +1,7 @@
 use crate::error::{ProtoError, Result};
 use crate::transport::header_map_to_entries;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use http::{HeaderName, HeaderValue, Method, Request, Version};
@@ -8,6 +10,7 @@ use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor};
+use prost_types::{FileDescriptorProto, FileDescriptorSet};
 use recon_airlock::{
     ComplianceReceipt, MaskConfig, MaskEngine, inspect_outbound, scrub_response_for_ai,
     scrub_text_secrets,
@@ -18,7 +21,7 @@ use recon_core::{
 use recon_wire::tls::{build_tls_config, connect_tls};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -46,7 +49,7 @@ pub struct GrpcMethodInfo {
     pub server_streaming: bool,
 }
 
-/// Service & RPC method catalog returned by [`inspect_proto_files`].
+/// Service & RPC method catalog returned by [`inspect_proto_files`] or [`reflect_grpc_endpoint`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrpcSchemaSummary {
     /// Discovered gRPC service names.
@@ -55,12 +58,35 @@ pub struct GrpcSchemaSummary {
     pub methods: Vec<GrpcMethodInfo>,
 }
 
+/// Live schema reflection result retrieved over `grpc.reflection.v1` or `v1alpha`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrpcReflectionResult {
+    /// Discovered services and RPC method signatures.
+    pub schema: GrpcSchemaSummary,
+    /// Protocol version negotiated (`v1` or `v1alpha`).
+    pub protocol_version: String,
+    /// Base64-encoded `FileDescriptorSet` ready to pass back via `GrpcCallRequest.descriptor_set_base64`.
+    pub descriptor_set_base64: String,
+}
+
+/// Individual decoded message frame from a unary or server-streaming gRPC response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrpcStreamFrame {
+    /// Zero-based message sequence index.
+    pub index: usize,
+    /// Arrival offset in milliseconds relative to RPC invocation start.
+    pub offset_ms: f64,
+    /// Decoded (and Airlock-scrubbed when enabled) protobuf message JSON.
+    pub payload: Value,
+}
+
 /// Input specification for invoking a unary or server-streaming gRPC method natively without `protoc`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GrpcCallRequest {
     /// Target endpoint base URL (`http://127.0.0.1:50051` or `https://grpc.example.com`).
     pub endpoint: String,
-    /// `.proto` source file paths compiled purely in Rust via `protox`.
+    /// `.proto` source file paths compiled purely in Rust via `protox` (optional when reflection is enabled).
+    #[serde(default)]
     pub proto_files: Vec<PathBuf>,
     /// Optional import root directories (parent dirs of `proto_files` are included automatically).
     #[serde(default)]
@@ -84,6 +110,12 @@ pub struct GrpcCallRequest {
     /// Scrub decoded protobuf response JSON messages & trailers via `maskkeel` PII Airlock.
     #[serde(default)]
     pub airlock: bool,
+    /// Discover schema live via gRPC Server Reflection (`v1`/`v1alpha`) when `descriptor_set_base64` and `proto_files` are omitted.
+    #[serde(default)]
+    pub use_reflection: bool,
+    /// Optional Base64-encoded `FileDescriptorSet` from [`reflect_grpc_endpoint`] avoiding duplicate reflection round-trips.
+    #[serde(default)]
+    pub descriptor_set_base64: Option<String>,
 }
 
 fn default_grpc_timeout_ms() -> u64 {
@@ -107,6 +139,9 @@ pub struct GrpcCallResponse {
     pub total_ms: f64,
     /// Decoded JSON response messages (`1` item for unary; `N` items for server-streaming).
     pub messages: Vec<Value>,
+    /// Frame-by-frame arrival timing & decoded JSON payloads.
+    #[serde(default)]
+    pub stream_frames: Vec<GrpcStreamFrame>,
     /// HTTP/2 response headers.
     pub response_headers: Vec<HeaderEntry>,
     /// HTTP/2 response trailers.
@@ -124,6 +159,10 @@ pub fn inspect_proto_files(
     include_dirs: &[PathBuf],
 ) -> Result<GrpcSchemaSummary> {
     let pool = compile_descriptor_pool(proto_files, include_dirs)?;
+    Ok(summarize_descriptor_pool(&pool))
+}
+
+fn summarize_descriptor_pool(pool: &DescriptorPool) -> GrpcSchemaSummary {
     let mut services = Vec::new();
     let mut methods = Vec::new();
 
@@ -143,7 +182,293 @@ pub fn inspect_proto_files(
         }
     }
 
-    Ok(GrpcSchemaSummary { services, methods })
+    GrpcSchemaSummary { services, methods }
+}
+
+mod reflection_wire {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ServerReflectionRequest {
+        #[prost(string, tag = "1")]
+        pub host: String,
+        #[prost(
+            oneof = "server_reflection_request::MessageRequest",
+            tags = "3, 4, 6, 7"
+        )]
+        pub message_request: Option<server_reflection_request::MessageRequest>,
+    }
+
+    pub mod server_reflection_request {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum MessageRequest {
+            #[prost(string, tag = "3")]
+            FileByFilename(String),
+            #[prost(string, tag = "4")]
+            FileContainingSymbol(String),
+            #[prost(string, tag = "6")]
+            AllExtensionNumbersOfType(String),
+            #[prost(string, tag = "7")]
+            ListServices(String),
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct FileDescriptorResponse {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        pub file_descriptor_proto: Vec<Vec<u8>>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ServiceResponse {
+        #[prost(string, tag = "1")]
+        pub name: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ListServiceResponse {
+        #[prost(message, repeated, tag = "1")]
+        pub service: Vec<ServiceResponse>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ErrorResponse {
+        #[prost(int32, tag = "1")]
+        pub error_code: i32,
+        #[prost(string, tag = "2")]
+        pub error_message: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ServerReflectionResponse {
+        #[prost(string, tag = "1")]
+        pub valid_host: String,
+        #[prost(
+            oneof = "server_reflection_response::MessageResponse",
+            tags = "4, 6, 7"
+        )]
+        pub message_response: Option<server_reflection_response::MessageResponse>,
+    }
+
+    pub mod server_reflection_response {
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum MessageResponse {
+            #[prost(message, tag = "4")]
+            FileDescriptor(super::FileDescriptorResponse),
+            #[prost(message, tag = "6")]
+            ListServices(super::ListServiceResponse),
+            #[prost(message, tag = "7")]
+            Error(super::ErrorResponse),
+        }
+    }
+}
+
+struct ReflectionTarget<'a> {
+    workspace_root: Option<&'a std::path::Path>,
+    endpoint: &'a str,
+    reflection_path: &'a str,
+    metadata: &'a [KeyValue],
+    auth: &'a AuthConfig,
+    env: Option<&'a EnvironmentSpec>,
+    timeout_ms: u64,
+}
+
+async fn send_reflection_call(
+    target: &ReflectionTarget<'_>,
+    msg_req: reflection_wire::server_reflection_request::MessageRequest,
+) -> Result<(RawH2GrpcResponse, reflection_wire::ServerReflectionResponse)> {
+    let encoded_req = reflection_wire::ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(msg_req),
+    }
+    .encode_to_vec();
+    let framed = encode_grpc_frame(&encoded_req);
+
+    let mut headers = target.metadata.to_vec();
+    headers.retain(|h| !h.key.eq_ignore_ascii_case("content-type"));
+    headers.push(KeyValue::new("content-type", "application/grpc"));
+    headers.push(KeyValue::new("te", "trailers"));
+
+    let url = format!(
+        "{}{}",
+        target.endpoint.trim_end_matches('/'),
+        target.reflection_path
+    );
+    let spec = RequestSpec {
+        id: "grpc-reflect".to_string(),
+        name: format!("gRPC Reflection {}", target.reflection_path),
+        method: HttpMethod::Post,
+        url,
+        headers,
+        auth: target.auth.clone(),
+        body: BodySpec::None,
+        timeout_ms: target.timeout_ms.max(500),
+        follow_redirects: false,
+        ..RequestSpec::default()
+    };
+
+    let (resolved, taints) =
+        crate::prepare_proto_request(target.workspace_root, &spec, target.env, None).await?;
+    let cleared = inspect_outbound(resolved, taints)?;
+    let (mut wire_req, _, _) = cleared.into_parts();
+    wire_req.body = framed;
+
+    let eff_timeout = target.timeout_ms.max(500);
+    let raw = tokio::time::timeout(
+        Duration::from_millis(eff_timeout),
+        send_h2_grpc(&wire_req, Instant::now()),
+    )
+    .await
+    .map_err(|_| ProtoError::Timeout(eff_timeout))??;
+
+    let (status, msg) = parse_grpc_status(&raw.headers, &raw.trailers);
+    if status != 0 {
+        return Err(ProtoError::Grpc(format!(
+            "gRPC reflection returned {} ({status}): {}",
+            grpc_status_label(status),
+            msg.unwrap_or_else(|| "no detail".to_string())
+        )));
+    }
+    let frames = extract_raw_grpc_frames(&raw.body_bytes)?;
+    let first = frames
+        .into_iter()
+        .next()
+        .ok_or_else(|| ProtoError::Grpc("gRPC reflection returned zero response frames".into()))?;
+    let decoded = reflection_wire::ServerReflectionResponse::decode(first.as_slice())
+        .map_err(|e| ProtoError::Grpc(format!("failed decoding reflection response: {e}")))?;
+    Ok((raw, decoded))
+}
+
+/// Queries live `grpc.reflection.v1` (with automatic `v1alpha` fallback) behind Recon's Outbound
+/// Secret Firewall and builds a reusable `FileDescriptorSet` without needing local `.proto` files.
+pub async fn reflect_grpc_endpoint(
+    workspace_root: Option<&std::path::Path>,
+    endpoint: &str,
+    metadata: &[KeyValue],
+    auth: &AuthConfig,
+    env: Option<&EnvironmentSpec>,
+    timeout_ms: u64,
+) -> Result<GrpcReflectionResult> {
+    let v1_path = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+    let v1alpha_path = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
+
+    let mut target = ReflectionTarget {
+        workspace_root,
+        endpoint,
+        reflection_path: v1_path,
+        metadata,
+        auth,
+        env,
+        timeout_ms,
+    };
+
+    let list_req =
+        reflection_wire::server_reflection_request::MessageRequest::ListServices(String::new());
+    let (protocol_version, list_resp) =
+        match Box::pin(send_reflection_call(&target, list_req.clone())).await {
+            Ok((_, resp)) => ("v1".to_string(), resp),
+            Err(ProtoError::Grpc(msg)) if msg.contains("UNIMPLEMENTED") || msg.contains("(12)") => {
+                target.reflection_path = v1alpha_path;
+                let (_, resp) = Box::pin(send_reflection_call(&target, list_req)).await?;
+                ("v1alpha".to_string(), resp)
+            }
+            Err(other) => return Err(other),
+        };
+
+    let service_names: Vec<String> = match list_resp.message_response {
+        Some(reflection_wire::server_reflection_response::MessageResponse::ListServices(list)) => {
+            list.service
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|n| !n.starts_with("grpc.reflection."))
+                .collect()
+        }
+        Some(reflection_wire::server_reflection_response::MessageResponse::Error(err)) => {
+            return Err(ProtoError::Grpc(format!(
+                "gRPC reflection error {}: {}",
+                err.error_code, err.error_message
+            )));
+        }
+        _ => {
+            return Err(ProtoError::Grpc(
+                "unexpected reflection response payload for list_services".to_string(),
+            ));
+        }
+    };
+
+    let mut files_by_name: BTreeMap<String, FileDescriptorProto> = BTreeMap::new();
+    let mut pending_deps: Vec<String> = Vec::new();
+    let mut visited_deps: HashSet<String> = HashSet::new();
+
+    for svc in &service_names {
+        let (_, resp) = Box::pin(send_reflection_call(
+            &target,
+            reflection_wire::server_reflection_request::MessageRequest::FileContainingSymbol(
+                svc.clone(),
+            ),
+        ))
+        .await?;
+        collect_descriptor_bytes(resp, &mut files_by_name, &mut pending_deps)?;
+    }
+
+    while let Some(dep_name) = pending_deps.pop() {
+        if files_by_name.contains_key(&dep_name) || !visited_deps.insert(dep_name.clone()) {
+            continue;
+        }
+        let (_, resp) = Box::pin(send_reflection_call(
+            &target,
+            reflection_wire::server_reflection_request::MessageRequest::FileByFilename(dep_name),
+        ))
+        .await?;
+        collect_descriptor_bytes(resp, &mut files_by_name, &mut pending_deps)?;
+    }
+
+    let fds = FileDescriptorSet {
+        file: files_by_name.into_values().collect(),
+    };
+    let raw_fds = fds.encode_to_vec();
+    let pool = DescriptorPool::from_file_descriptor_set(fds)
+        .map_err(|e| ProtoError::ProtoCompile(format!("reflected descriptor pool invalid: {e}")))?;
+
+    Ok(GrpcReflectionResult {
+        schema: summarize_descriptor_pool(&pool),
+        protocol_version,
+        descriptor_set_base64: STANDARD.encode(raw_fds),
+    })
+}
+
+fn collect_descriptor_bytes(
+    resp: reflection_wire::ServerReflectionResponse,
+    files: &mut BTreeMap<String, FileDescriptorProto>,
+    pending_deps: &mut Vec<String>,
+) -> Result<()> {
+    match resp.message_response {
+        Some(reflection_wire::server_reflection_response::MessageResponse::FileDescriptor(
+            fd_resp,
+        )) => {
+            for raw in fd_resp.file_descriptor_proto {
+                let fdp = FileDescriptorProto::decode(raw.as_slice()).map_err(|e| {
+                    ProtoError::ProtoCompile(format!("invalid reflected FileDescriptorProto: {e}"))
+                })?;
+                for dep in &fdp.dependency {
+                    if !files.contains_key(dep) {
+                        pending_deps.push(dep.clone());
+                    }
+                }
+                if let Some(name) = fdp.name.clone() {
+                    files.entry(name).or_insert(fdp);
+                }
+            }
+            Ok(())
+        }
+        Some(reflection_wire::server_reflection_response::MessageResponse::Error(err)) => {
+            Err(ProtoError::Grpc(format!(
+                "gRPC reflection error {}: {}",
+                err.error_code, err.error_message
+            )))
+        }
+        _ => Err(ProtoError::Grpc(
+            "unexpected reflection response payload".to_string(),
+        )),
+    }
 }
 
 /// Invokes a unary or server-streaming gRPC endpoint natively over HTTP/2 (`h2` or `h2c`)
@@ -156,7 +481,40 @@ pub async fn invoke_grpc(
     mask_config: &MaskConfig,
 ) -> Result<GrpcCallResponse> {
     let t0 = Instant::now();
-    let pool = compile_descriptor_pool(&call.proto_files, &call.include_dirs)?;
+    let pool = if let Some(b64) = call
+        .descriptor_set_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = STANDARD.decode(b64).map_err(|e| {
+            ProtoError::ProtoCompile(format!("invalid `descriptor_set_base64`: {e}"))
+        })?;
+        let fds = FileDescriptorSet::decode(raw.as_slice()).map_err(|e| {
+            ProtoError::ProtoCompile(format!("invalid reflected FileDescriptorSet: {e}"))
+        })?;
+        DescriptorPool::from_file_descriptor_set(fds)
+            .map_err(|e| ProtoError::ProtoCompile(format!("descriptor pool decode error: {e}")))?
+    } else if call.use_reflection && call.proto_files.is_empty() {
+        let reflected = Box::pin(reflect_grpc_endpoint(
+            workspace_root,
+            &call.endpoint,
+            &call.metadata,
+            &call.auth,
+            env,
+            call.timeout_ms,
+        ))
+        .await?;
+        let raw = STANDARD
+            .decode(&reflected.descriptor_set_base64)
+            .map_err(|e| ProtoError::ProtoCompile(e.to_string()))?;
+        let fds = FileDescriptorSet::decode(raw.as_slice())
+            .map_err(|e| ProtoError::ProtoCompile(e.to_string()))?;
+        DescriptorPool::from_file_descriptor_set(fds)
+            .map_err(|e| ProtoError::ProtoCompile(e.to_string()))?
+    } else {
+        compile_descriptor_pool(&call.proto_files, &call.include_dirs)?
+    };
     let method_desc = find_method_descriptor(&pool, &call.service, &call.method)?;
     let full_path = format!(
         "/{}/{}",
@@ -207,11 +565,15 @@ pub async fn invoke_grpc(
     wire_req.body = framed_body;
 
     let timeout_ms = call.timeout_ms.max(500);
-    let raw_grpc = tokio::time::timeout(Duration::from_millis(timeout_ms), send_h2_grpc(&wire_req))
-        .await
-        .map_err(|_| ProtoError::Timeout(timeout_ms))??;
+    let raw_grpc = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        send_h2_grpc(&wire_req, t0),
+    )
+    .await
+    .map_err(|_| ProtoError::Timeout(timeout_ms))??;
 
-    let decoded_msgs = decode_grpc_frames(method_desc.output(), &raw_grpc.body_bytes)?;
+    let (decoded_msgs, frame_offsets) =
+        decode_grpc_frames_with_timings(method_desc.output(), &raw_grpc.chunk_offsets)?;
     let mut raw_values = Vec::with_capacity(decoded_msgs.len());
     for msg in decoded_msgs {
         let val = serde_json::to_value(&msg).map_err(|e| {
@@ -236,6 +598,15 @@ pub async fn invoke_grpc(
     } else {
         raw_values
     };
+    let stream_frames: Vec<GrpcStreamFrame> = final_messages
+        .iter()
+        .enumerate()
+        .map(|(index, payload)| GrpcStreamFrame {
+            index,
+            offset_ms: frame_offsets.get(index).copied().unwrap_or(0.0),
+            payload: payload.clone(),
+        })
+        .collect();
 
     let (grpc_status, grpc_message) = parse_grpc_status(&raw_grpc.headers, &raw_grpc.trailers);
 
@@ -249,6 +620,7 @@ pub async fn invoke_grpc(
         grpc_message,
         total_ms: t0.elapsed().as_secs_f64() * 1_000.0,
         messages: final_messages,
+        stream_frames,
         response_headers: if call.airlock {
             combined_airlock.headers
         } else {
@@ -264,9 +636,10 @@ struct RawH2GrpcResponse {
     headers: Vec<HeaderEntry>,
     trailers: Vec<HeaderEntry>,
     body_bytes: Vec<u8>,
+    chunk_offsets: Vec<(Vec<u8>, f64)>,
 }
 
-async fn send_h2_grpc(req: &recon_core::ResolvedRequest) -> Result<RawH2GrpcResponse> {
+async fn send_h2_grpc(req: &recon_core::ResolvedRequest, t0: Instant) -> Result<RawH2GrpcResponse> {
     let url = Url::parse(&req.url).map_err(|e| ProtoError::InvalidUrl {
         url: req.url.clone(),
         message: e.to_string(),
@@ -358,13 +731,16 @@ async fn send_h2_grpc(req: &recon_core::ResolvedRequest) -> Result<RawH2GrpcResp
     let headers = header_map_to_entries(resp.headers());
     let mut trailers = Vec::new();
     let mut body_bytes = Vec::new();
+    let mut chunk_offsets = Vec::new();
     let mut incoming = resp.into_body();
 
     while let Some(frame_res) = incoming.frame().await {
         let frame = frame_res
             .map_err(|e| ProtoError::Transport(format!("failed reading gRPC HTTP/2 frame: {e}")))?;
         if let Some(data) = frame.data_ref() {
+            let offset_ms = t0.elapsed().as_secs_f64() * 1_000.0;
             body_bytes.extend_from_slice(data);
+            chunk_offsets.push((data.to_vec(), offset_ms));
         } else if let Some(tr) = frame.trailers_ref() {
             trailers.extend(header_map_to_entries(tr));
         }
@@ -374,6 +750,7 @@ async fn send_h2_grpc(req: &recon_core::ResolvedRequest) -> Result<RawH2GrpcResp
         headers,
         trailers,
         body_bytes,
+        chunk_offsets,
     })
 }
 
@@ -454,36 +831,51 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Vec<u8> {
     out.to_vec()
 }
 
-fn decode_grpc_frames(
-    output_desc: prost_reflect::MessageDescriptor,
-    bytes: &[u8],
-) -> Result<Vec<DynamicMessage>> {
-    let mut messages = Vec::new();
+fn extract_raw_grpc_frames(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let (raw, _) = extract_raw_grpc_frames_with_timings(&[(bytes.to_vec(), 0.0)])?;
+    Ok(raw)
+}
+
+fn extract_raw_grpc_frames_with_timings(
+    chunks: &[(Vec<u8>, f64)],
+) -> Result<(Vec<Vec<u8>>, Vec<f64>)> {
+    let mut combined = Vec::new();
+    let mut byte_times: Vec<(usize, f64)> = Vec::new();
+    for (chunk, ts) in chunks {
+        if !chunk.is_empty() {
+            combined.extend_from_slice(chunk);
+            byte_times.push((combined.len(), *ts));
+        }
+    }
+
+    let mut payloads = Vec::new();
+    let mut offsets = Vec::new();
     let mut cursor = 0usize;
 
-    while cursor < bytes.len() {
-        if cursor + 5 > bytes.len() {
+    while cursor < combined.len() {
+        if cursor + 5 > combined.len() {
             return Err(ProtoError::Grpc(
                 "truncated 5-byte gRPC frame header in response body".to_string(),
             ));
         }
-        let compressed = bytes[cursor];
+        let compressed = combined[cursor];
         let len = u32::from_be_bytes([
-            bytes[cursor + 1],
-            bytes[cursor + 2],
-            bytes[cursor + 3],
-            bytes[cursor + 4],
+            combined[cursor + 1],
+            combined[cursor + 2],
+            combined[cursor + 3],
+            combined[cursor + 4],
         ]) as usize;
         cursor += 5;
 
-        if cursor + len > bytes.len() {
+        if cursor + len > combined.len() {
             return Err(ProtoError::Grpc(format!(
                 "truncated gRPC message body (expected {len} bytes, {} remaining)",
-                bytes.len() - cursor
+                combined.len() - cursor
             )));
         }
-        let slice = &bytes[cursor..cursor + len];
-        cursor += len;
+        let frame_end = cursor + len;
+        let slice = &combined[cursor..frame_end];
+        cursor = frame_end;
 
         let msg_bytes: Vec<u8> = match compressed {
             0 => slice.to_vec(),
@@ -502,12 +894,30 @@ fn decode_grpc_frames(
             }
         };
 
+        let offset_ms = byte_times
+            .iter()
+            .find(|(end_pos, _)| *end_pos >= frame_end)
+            .map(|(_, ts)| *ts)
+            .unwrap_or(0.0);
+        payloads.push(msg_bytes);
+        offsets.push(offset_ms);
+    }
+
+    Ok((payloads, offsets))
+}
+
+fn decode_grpc_frames_with_timings(
+    output_desc: prost_reflect::MessageDescriptor,
+    chunks: &[(Vec<u8>, f64)],
+) -> Result<(Vec<DynamicMessage>, Vec<f64>)> {
+    let (raw_frames, offsets) = extract_raw_grpc_frames_with_timings(chunks)?;
+    let mut messages = Vec::with_capacity(raw_frames.len());
+    for msg_bytes in raw_frames {
         let dyn_msg = DynamicMessage::decode(output_desc.clone(), msg_bytes.as_slice())
             .map_err(|e| ProtoError::Grpc(format!("protobuf decode failed: {e}")))?;
         messages.push(dyn_msg);
     }
-
-    Ok(messages)
+    Ok((messages, offsets))
 }
 
 fn parse_grpc_status(headers: &[HeaderEntry], trailers: &[HeaderEntry]) -> (i32, Option<String>) {

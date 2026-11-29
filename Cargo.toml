@@ -87,6 +87,7 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 protox = "0.10"
 prost = "0.14"
+prost-types = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 
 age = { version = "0.12", features = ["armor"] }

@@ -19,8 +19,8 @@ pub use graphql::{
     GraphQlTypeInfo, execute_graphql, introspect_graphql, query_is_mutation,
 };
 pub use grpc::{
-    GrpcCallRequest, GrpcCallResponse, GrpcMethodInfo, GrpcSchemaSummary, encode_grpc_frame,
-    inspect_proto_files, invoke_grpc,
+    GrpcCallRequest, GrpcCallResponse, GrpcMethodInfo, GrpcReflectionResult, GrpcSchemaSummary,
+    GrpcStreamFrame, encode_grpc_frame, inspect_proto_files, invoke_grpc, reflect_grpc_endpoint,
 };
 pub use sse::{SseEvent, SseRequestConfig, SseStreamReport, sse_default_headers, stream_sse};
 pub use ws_client::{

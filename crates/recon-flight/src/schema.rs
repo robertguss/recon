@@ -70,6 +70,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             created_at TEXT NOT NULL,
             UNIQUE(request_id, pattern)
         );
+
+        CREATE TABLE IF NOT EXISTS run_blobs (
+            run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            content_type TEXT,
+            data BLOB NOT NULL
+        );
         "#,
     )?;
     Ok(())

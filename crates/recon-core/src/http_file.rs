@@ -328,10 +328,27 @@ pub fn serialize_http_file(requests: &[RequestSpec]) -> String {
                 out.push('\n');
                 for part in parts {
                     out.push_str("--recon-boundary\n");
-                    out.push_str(&format!(
-                        "Content-Disposition: form-data; name=\"{}\"\n\n{}\n",
-                        part.name, part.value
-                    ));
+                    if let Some(filename) = &part.filename {
+                        out.push_str(&format!(
+                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\n",
+                            part.name, filename
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "Content-Disposition: form-data; name=\"{}\"\n",
+                            part.name
+                        ));
+                    }
+                    if let Some(ct) = &part.content_type {
+                        out.push_str(&format!("Content-Type: {ct}\n"));
+                    }
+                    out.push('\n');
+                    if part.is_base64 {
+                        out.push_str("<binary-base64-omitted>\n");
+                    } else {
+                        out.push_str(&part.value);
+                        out.push('\n');
+                    }
                 }
                 out.push_str("--recon-boundary--\n");
             }

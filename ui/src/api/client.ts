@@ -1,4 +1,5 @@
 import type {
+  AgentPolicy,
   AirlockOutput,
   BugCapsule,
   CapsuleReplayResult,
@@ -12,6 +13,7 @@ import type {
   GraphQlSchemaSummary,
   GrpcCallRequest,
   GrpcCallResponse,
+  GrpcReflectionResult,
   GrpcSchemaSummary,
   HeaderEntry,
   KeyValue,
@@ -47,6 +49,7 @@ import type {
   StoredCookie,
   VaultStatus,
   VaultStatusResponse,
+  WorkspaceConfigView,
   WorkspaceSnapshot,
   WsFrame,
   WsStatusResponse,
@@ -104,6 +107,53 @@ export const reconApi = {
     apiFetch<{ deleted: boolean }>(`/api/v1/requests/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  duplicateRequest: (id: string, newName?: string) =>
+    apiFetch<{ duplicated: boolean; request: RequestSpec }>(
+      `/api/v1/requests/${encodeURIComponent(id)}/duplicate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(newName ? { new_name: newName } : {}),
+      }
+    ),
+
+  renameRequest: (id: string, name: string, folder?: string | null) =>
+    apiFetch<{ renamed: boolean; request: RequestSpec }>(
+      `/api/v1/requests/${encodeURIComponent(id)}/rename`,
+      {
+        method: 'POST',
+        body: JSON.stringify(folder !== undefined ? { name, folder } : { name }),
+      }
+    ),
+
+  workspaceConfig: () => apiFetch<WorkspaceConfigView>('/api/v1/workspace/config'),
+
+  saveWorkspaceConfig: (patch: {
+    name?: string;
+    default_env?: string;
+    volatile_paths?: string[];
+    editor_uri_template?: string;
+    agent_policy?: AgentPolicy;
+  }) =>
+    apiFetch<WorkspaceConfigView & { saved: boolean }>('/api/v1/workspace/config', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+
+  saveEnvironment: (name: string, variables: Record<string, unknown>) =>
+    apiFetch<{ saved: boolean; name: string }>('/api/v1/environments/save', {
+      method: 'POST',
+      body: JSON.stringify({ name, variables }),
+    }),
+
+  deleteEnvironment: (name: string) =>
+    apiFetch<{ deleted: boolean; name: string }>(
+      `/api/v1/environments/${encodeURIComponent(name)}`,
+      { method: 'DELETE' }
+    ),
+
+  runBodyUrl: (runId: string, download = false) =>
+    `/api/v1/runs/${encodeURIComponent(runId)}/body${download ? '?download=1' : ''}`,
 
   send: (
     request: RequestSpec,
@@ -359,6 +409,12 @@ export const reconApi = {
     apiFetch<{ schema: GrpcSchemaSummary }>('/api/v1/grpc/inspect', {
       method: 'POST',
       body: JSON.stringify({ proto_files, include_dirs }),
+    }),
+
+  grpcReflect: (endpoint: string, env: string) =>
+    apiFetch<{ reflection: GrpcReflectionResult }>('/api/v1/grpc/reflect', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint, env }),
     }),
 
   grpcCall: (call: GrpcCallRequest, env: string) =>

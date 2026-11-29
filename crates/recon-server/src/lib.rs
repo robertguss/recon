@@ -406,13 +406,27 @@ pub async fn start_server_with_options(
 pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/api/v1/workspace", get(routes::get_workspace))
+        .route(
+            "/api/v1/workspace/config",
+            get(routes::get_workspace_config).post(routes::save_workspace_config),
+        )
         .route("/api/v1/requests/save", post(routes::save_request))
         .route("/api/v1/requests/{id}", delete(routes::delete_request))
+        .route(
+            "/api/v1/requests/{id}/duplicate",
+            post(routes::duplicate_request),
+        )
+        .route("/api/v1/requests/{id}/rename", post(routes::rename_request))
         .route("/api/v1/environments/save", post(routes::save_environment))
+        .route(
+            "/api/v1/environments/{name}",
+            delete(routes::delete_environment),
+        )
         .route("/api/v1/send", post(routes::send_request))
         .route("/api/v1/twin", post(routes::twin_run))
         .route("/api/v1/runs", get(routes::list_runs))
         .route("/api/v1/runs/{id}", get(routes::get_run))
+        .route("/api/v1/runs/{id}/body", get(routes::get_run_body))
         .route("/api/v1/runs/{id}/airlock", get(routes::get_run_airlock))
         .route("/api/v1/runs/{id}/baseline", post(routes::set_baseline))
         .route("/api/v1/search", get(routes::search_runs))
@@ -488,6 +502,7 @@ pub fn build_router(state: ServerState) -> Router {
             post(routes::graphql_introspect_handler),
         )
         .route("/api/v1/grpc/inspect", post(routes::grpc_inspect_handler))
+        .route("/api/v1/grpc/reflect", post(routes::grpc_reflect_handler))
         .route("/api/v1/grpc/call", post(routes::grpc_call_handler))
         .route("/api/v1/vault/status", get(routes::vault_status_handler))
         .route("/api/v1/vault/init", post(routes::vault_init_handler))
@@ -562,6 +577,14 @@ pub fn build_router(state: ServerState) -> Router {
         .route(
             "/_sandbox/local/v1/enrollments",
             post(routes::sandbox_create_enrollment),
+        )
+        .route(
+            "/_sandbox/local/v1/badge.png",
+            get(routes::sandbox_badge_png),
+        )
+        .route(
+            "/_sandbox/local/v1/receipt.pdf",
+            get(routes::sandbox_receipt_pdf),
         )
         .route("/ws", get(ws::ws_handler))
         .fallback(routes::static_handler)

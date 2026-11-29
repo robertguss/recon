@@ -17,7 +17,7 @@ use recon_core::{
 use recon_proto::{
     GraphQlRequest, GrpcCallRequest, ProtoError, SseRequestConfig, WsExchangeConfig,
     encode_grpc_frame, execute_graphql, execute_ws_exchange, inspect_proto_files,
-    introspect_graphql, invoke_grpc, stream_sse,
+    introspect_graphql, invoke_grpc, reflect_grpc_endpoint, stream_sse,
 };
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::json;
@@ -451,6 +451,7 @@ service EchoService {
             auth: Default::default(),
             timeout_ms: 5_000,
             airlock: true,
+            ..GrpcCallRequest::default()
         },
         None,
         &engine,
@@ -482,6 +483,7 @@ service EchoService {
             auth: Default::default(),
             timeout_ms: 5_000,
             airlock: true,
+            ..GrpcCallRequest::default()
         },
         None,
         &engine,
@@ -621,4 +623,216 @@ async fn graphql_and_sse_use_age_vault_and_hmac_auth() {
     .await
     .expect("SSE with age:// succeeds");
     assert_eq!(sse_res.assembled_text, "auth-ok");
+}
+
+#[tokio::test]
+async fn grpc_server_reflection_discovers_and_invokes_without_proto_files() {
+    use prost::Message as _;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ReflReq {
+        #[prost(string, tag = "1")]
+        host: String,
+        #[prost(string, optional, tag = "3")]
+        file_by_filename: Option<String>,
+        #[prost(string, optional, tag = "4")]
+        file_containing_symbol: Option<String>,
+        #[prost(string, optional, tag = "7")]
+        list_services: Option<String>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FileDescResp {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        file_descriptor_proto: Vec<Vec<u8>>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct SvcItem {
+        #[prost(string, tag = "1")]
+        name: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ListSvcResp {
+        #[prost(message, repeated, tag = "1")]
+        service: Vec<SvcItem>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct ReflResp {
+        #[prost(string, tag = "1")]
+        valid_host: String,
+        #[prost(message, optional, tag = "4")]
+        file_descriptor_response: Option<FileDescResp>,
+        #[prost(message, optional, tag = "6")]
+        list_services_response: Option<ListSvcResp>,
+    }
+
+    let dir = TempDir::new().unwrap();
+    let proto_path = dir.path().join("refl.proto");
+    std::fs::write(
+        &proto_path,
+        r#"syntax = "proto3";
+package reflect.v1;
+
+message PingReq { string text = 1; }
+message PingReply { string text = 1; }
+
+service PingService {
+  rpc StreamPing (PingReq) returns (stream PingReply);
+}
+"#,
+    )
+    .unwrap();
+
+    let fds = protox::compile(
+        std::slice::from_ref(&proto_path),
+        &[dir.path().to_path_buf()],
+    )
+    .unwrap();
+    let pool = prost_reflect::DescriptorPool::from_file_descriptor_set(fds.clone()).unwrap();
+    let reply_desc = pool.get_message_by_name("reflect.v1.PingReply").unwrap();
+    let fdp_bytes = fds.file[0].encode_to_vec();
+
+    let make_reply = |t: &str| {
+        let mut dm = prost_reflect::DynamicMessage::new(reply_desc.clone());
+        dm.set_field_by_name("text", prost_reflect::Value::String(t.to_string()));
+        dm.encode_to_vec()
+    };
+    let s1 = make_reply("frame-a");
+    let s2 = make_reply("frame-b");
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let fdp_c = fdp_bytes.clone();
+            let s1_c = s1.clone();
+            let s2_c = s2.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<Incoming>| {
+                    let path = req.uri().path().to_string();
+                    let fdp_c2 = fdp_c.clone();
+                    let s1_c2 = s1_c.clone();
+                    let s2_c2 = s2_c.clone();
+                    async move {
+                        let body_bytes = http_body_util::BodyExt::collect(req.into_body())
+                            .await
+                            .unwrap()
+                            .to_bytes();
+
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                        trailers.insert("grpc-message", HeaderValue::from_static("OK"));
+
+                        if path == "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo" {
+                            // Unimplemented on v1 -> test automatic fallback to v1alpha!
+                            trailers.insert("grpc-status", HeaderValue::from_static("12"));
+                            trailers
+                                .insert("grpc-message", HeaderValue::from_static("use v1alpha"));
+                            let body = FramedGrpcTestBody {
+                                data: Some(Bytes::new()),
+                                trailers: Some(trailers),
+                            };
+                            return Ok::<_, Infallible>(
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap(),
+                            );
+                        }
+
+                        if path == "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"
+                        {
+                            let msg_slice = &body_bytes[5..];
+                            let decoded = ReflReq::decode(msg_slice).unwrap();
+                            let reply_msg = if decoded.list_services.is_some() {
+                                ReflResp {
+                                    valid_host: "127.0.0.1".to_string(),
+                                    file_descriptor_response: None,
+                                    list_services_response: Some(ListSvcResp {
+                                        service: vec![SvcItem {
+                                            name: "reflect.v1.PingService".to_string(),
+                                        }],
+                                    }),
+                                }
+                            } else {
+                                ReflResp {
+                                    valid_host: "127.0.0.1".to_string(),
+                                    file_descriptor_response: Some(FileDescResp {
+                                        file_descriptor_proto: vec![fdp_c2],
+                                    }),
+                                    list_services_response: None,
+                                }
+                            };
+                            let framed = encode_grpc_frame(&reply_msg.encode_to_vec());
+                            let body = FramedGrpcTestBody {
+                                data: Some(Bytes::from(framed)),
+                                trailers: Some(trailers),
+                            };
+                            return Ok::<_, Infallible>(
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap(),
+                            );
+                        }
+
+                        let mut combined = encode_grpc_frame(&s1_c2);
+                        combined.extend_from_slice(&encode_grpc_frame(&s2_c2));
+                        let body = FramedGrpcTestBody {
+                            data: Some(Bytes::from(combined)),
+                            trailers: Some(trailers),
+                        };
+                        Ok::<_, Infallible>(
+                            HttpResponse::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(body)
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let endpoint = format!("http://{grpc_addr}");
+    let refl = reflect_grpc_endpoint(None, &endpoint, &[], &Default::default(), None, 5_000)
+        .await
+        .expect("reflection succeeds with v1alpha fallback");
+    assert_eq!(refl.protocol_version, "v1alpha");
+    assert_eq!(refl.schema.services, vec!["reflect.v1.PingService"]);
+    assert_eq!(refl.schema.methods[0].method, "StreamPing");
+
+    let mask_cfg = MaskConfig::default();
+    let engine = MaskEngine::new("refl-salt", Some("example.edu"), 30);
+    let call_resp = invoke_grpc(
+        None,
+        &GrpcCallRequest {
+            endpoint,
+            service: "reflect.v1.PingService".to_string(),
+            method: "StreamPing".to_string(),
+            request_json: json!({ "text": "hi" }),
+            use_reflection: true,
+            ..GrpcCallRequest::default()
+        },
+        None,
+        &engine,
+        &mask_cfg,
+    )
+    .await
+    .expect("invoke via reflection succeeds");
+
+    assert_eq!(call_resp.grpc_status, 0);
+    assert_eq!(call_resp.messages.len(), 2);
+    assert_eq!(call_resp.stream_frames.len(), 2);
+    assert_eq!(call_resp.stream_frames[0].index, 0);
+    assert_eq!(call_resp.stream_frames[0].payload["text"], "frame-a");
+    assert_eq!(call_resp.stream_frames[1].payload["text"], "frame-b");
 }

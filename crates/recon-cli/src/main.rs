@@ -3780,6 +3780,7 @@ async fn cmd_grpc(root: &Path, salt: &str, args: GrpcArgs, fmt: OutputFormat) ->
         auth: AuthConfig::default(),
         timeout_ms: args.timeout_ms.max(100),
         airlock: args.airlock,
+        ..GrpcCallRequest::default()
     };
 
     let resp = match Box::pin(invoke_grpc(Some(root), &call, env, &engine, &mask_cfg)).await {

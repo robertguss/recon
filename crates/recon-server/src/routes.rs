@@ -35,7 +35,9 @@ use recon_core::importers::{ImportFormat, import_str};
 use recon_core::jsonpath::query_jsonpath;
 use recon_core::jwt::find_and_decode_jwts;
 use recon_core::typegen::{TypeGenLang, generate_types};
-use recon_core::{EnvValue, HeaderEntry, KeyValue, RequestSpec, Workspace, template};
+use recon_core::{
+    AgentPolicy, AuthConfig, EnvValue, HeaderEntry, KeyValue, RequestSpec, Workspace, template,
+};
 use recon_flight::{ActorKind, FlightQuery, NewRunRecord, RunRecord, RunSummary};
 use recon_lab::{
     FlowSummary, LoadConfig, PaginationConfig, discover_flows, execute_flow, execute_paginated,
@@ -43,7 +45,8 @@ use recon_lab::{
 };
 use recon_proto::{
     GraphQlRequest, GrpcCallRequest, ProtoError, SseRequestConfig, connect_ws_session,
-    execute_graphql, inspect_proto_files, introspect_graphql, invoke_grpc, stream_sse,
+    execute_graphql, inspect_proto_files, introspect_graphql, invoke_grpc, reflect_grpc_endpoint,
+    stream_sse,
 };
 use recon_proxy::{
     ChaosConfig, MockServerConfig, ShadowConfig, build_mock_pack_from_flight, start_mock_server,
@@ -57,7 +60,7 @@ use recon_wire::{ProxySettings, StoredCookie};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
 
@@ -200,6 +203,116 @@ pub async fn get_workspace(State(state): State<ServerState>) -> ApiResult<Value>
     })))
 }
 
+pub async fn get_workspace_config(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    Ok(Json(json!({
+        "name": ws.config.name,
+        "default_env": ws.config.default_env,
+        "volatile_paths": ws.config.volatile_paths,
+        "editor_uri_template": ws.config.editor_uri_template,
+        "agent_policy": ws.config.agent_policy,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SaveWorkspaceConfigBody {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub default_env: Option<String>,
+    #[serde(default)]
+    pub volatile_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub editor_uri_template: Option<String>,
+    #[serde(default)]
+    pub agent_policy: Option<AgentPolicy>,
+}
+
+pub async fn save_workspace_config(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<SaveWorkspaceConfigBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let mut ws = load_workspace(&state)?;
+    if let Some(name) = payload.name {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            ws.config.name = trimmed;
+        }
+    }
+    if let Some(default_env) = payload.default_env {
+        let trimmed = default_env.trim().to_string();
+        if !trimmed.is_empty() {
+            ws.config.default_env = trimmed;
+        }
+    }
+    if let Some(volatile_paths) = payload.volatile_paths {
+        ws.config.volatile_paths = volatile_paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+    if let Some(editor_uri) = payload.editor_uri_template {
+        let trimmed = editor_uri.trim().to_string();
+        if !trimmed.is_empty() {
+            ws.config.editor_uri_template = trimmed;
+        }
+    }
+    if let Some(policy) = payload.agent_policy {
+        ws.config.agent_policy = policy;
+    }
+    ws.save_config()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({
+        "saved": true,
+        "name": ws.config.name,
+        "default_env": ws.config.default_env,
+        "volatile_paths": ws.config.volatile_paths,
+        "editor_uri_template": ws.config.editor_uri_template,
+        "agent_policy": ws.config.agent_policy,
+    })))
+}
+
+fn default_request_rel_file(ws: &Workspace, name: &str) -> String {
+    let dir = &ws.config.collections_dir;
+    let slug = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let file = if slug.is_empty() {
+        "requests".to_string()
+    } else {
+        slug
+    };
+    format!("{dir}/{file}.http")
+}
+
+fn write_http_requests(
+    ws_root: &Path,
+    rel_file: &str,
+    reqs: &[RequestSpec],
+) -> std::result::Result<(), ApiError> {
+    let abs = ws_root.join(rel_file);
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| ApiError::Internal(e.to_string()))?;
+    }
+    std::fs::write(&abs, serialize_http_file(reqs)).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
 #[derive(Deserialize)]
 pub struct SaveRequestBody {
     pub request: RequestSpec,
@@ -213,33 +326,11 @@ pub async fn save_request(
     check_token(&headers, &state)?;
     let ws = load_workspace(&state)?;
     let mut req = payload.request;
-    let rel_file = req.source_file.clone().unwrap_or_else(|| {
-        let dir = &ws.config.collections_dir;
-        let slug = req
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string();
-        let file = if slug.is_empty() {
-            "requests".to_string()
-        } else {
-            slug
-        };
-        format!("{dir}/{file}.http")
-    });
+    let rel_file = req
+        .source_file
+        .clone()
+        .unwrap_or_else(|| default_request_rel_file(&ws, &req.name));
     req.source_file = Some(rel_file.clone());
-    let abs = state.workspace_root().join(&rel_file);
-    if let Some(parent) = abs.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| ApiError::Internal(e.to_string()))?;
-    }
 
     // Preserve sibling requests stored in the same `.http` file.
     let mut file_reqs: Vec<RequestSpec> = ws
@@ -253,10 +344,124 @@ pub async fn save_request(
         file_reqs.push(req.clone());
     }
 
-    let rendered = serialize_http_file(&file_reqs);
-    std::fs::write(&abs, rendered).map_err(|e| ApiError::Internal(e.to_string()))?;
+    write_http_requests(&state.workspace_root(), &rel_file, &file_reqs)?;
 
     Ok(Json(json!({ "saved": true, "request": req })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DuplicateRequestBody {
+    #[serde(default)]
+    pub new_name: Option<String>,
+}
+
+pub async fn duplicate_request(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<DuplicateRequestBody>>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let Some(target) = ws.requests.iter().find(|r| r.id == id).cloned() else {
+        return Err(ApiError::NotFound(format!("request `{id}` not found")));
+    };
+    let rel = target
+        .source_file
+        .clone()
+        .unwrap_or_else(|| default_request_rel_file(&ws, &target.name));
+    let copy_name = body
+        .and_then(|Json(b)| b.new_name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{} (Copy)", target.name));
+    let mut dup = target;
+    dup.name.clone_from(&copy_name);
+    dup.source_file = Some(rel.clone());
+
+    let mut file_reqs: Vec<RequestSpec> = ws
+        .requests
+        .into_iter()
+        .filter(|r| r.source_file.as_deref() == Some(rel.as_str()))
+        .collect();
+    file_reqs.push(dup);
+    write_http_requests(&state.workspace_root(), &rel, &file_reqs)?;
+
+    // Reload so the returned `id` matches the deterministic `.http` parse ID.
+    let reloaded = load_workspace(&state)?;
+    let created = reloaded
+        .requests
+        .into_iter()
+        .rev()
+        .find(|r| r.source_file.as_deref() == Some(rel.as_str()) && r.name == copy_name)
+        .ok_or_else(|| ApiError::Internal("duplicated request missing after save".to_string()))?;
+
+    Ok(Json(json!({ "duplicated": true, "request": created })))
+}
+
+#[derive(Deserialize)]
+pub struct RenameRequestBody {
+    pub name: String,
+    #[serde(default)]
+    pub folder: Option<Option<String>>,
+}
+
+pub async fn rename_request(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<RenameRequestBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let new_name = payload.name.trim().to_string();
+    if new_name.is_empty() {
+        return Err(ApiError::BadRequest(
+            "request name cannot be empty".to_string(),
+        ));
+    }
+    let ws = load_workspace(&state)?;
+    let Some(target) = ws.requests.iter().find(|r| r.id == id).cloned() else {
+        return Err(ApiError::NotFound(format!("request `{id}` not found")));
+    };
+    let rel = target
+        .source_file
+        .clone()
+        .unwrap_or_else(|| default_request_rel_file(&ws, &new_name));
+
+    let mut target_index = None;
+    let mut file_reqs: Vec<RequestSpec> = ws
+        .requests
+        .into_iter()
+        .filter(|r| r.source_file.as_deref() == Some(rel.as_str()))
+        .collect();
+    for (idx, r) in file_reqs.iter_mut().enumerate() {
+        if r.id == id {
+            r.name.clone_from(&new_name);
+            if let Some(folder_opt) = &payload.folder {
+                r.folder = folder_opt.as_ref().and_then(|f| {
+                    let t = f.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                });
+            }
+            target_index = Some(idx);
+            break;
+        }
+    }
+    if target_index.is_none() {
+        return Err(ApiError::NotFound(format!("request `{id}` not found")));
+    }
+
+    write_http_requests(&state.workspace_root(), &rel, &file_reqs)?;
+
+    let reloaded = load_workspace(&state)?;
+    let updated = reloaded
+        .requests
+        .into_iter()
+        .filter(|r| r.source_file.as_deref() == Some(rel.as_str()))
+        .nth(target_index.unwrap_or(0))
+        .ok_or_else(|| ApiError::Internal("renamed request missing after save".to_string()))?;
+
+    Ok(Json(json!({ "renamed": true, "request": updated })))
 }
 
 pub async fn delete_request(
@@ -292,7 +497,73 @@ pub async fn delete_request(
 #[derive(Deserialize)]
 pub struct SaveEnvironmentBody {
     pub name: String,
-    pub variables: IndexMap<String, EnvValue>,
+    pub variables: IndexMap<String, Value>,
+}
+
+fn resolve_saved_env_var(
+    key: &str,
+    raw: &Value,
+    existing: Option<&EnvValue>,
+) -> std::result::Result<EnvValue, ApiError> {
+    if let Some(s) = raw.as_str() {
+        return Ok(EnvValue::Plain(s.to_string()));
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(ApiError::BadRequest(format!(
+            "invalid environment value for `{key}`"
+        )));
+    };
+    let kind = obj.get("kind").and_then(|v| v.as_str());
+    let is_secret =
+        obj.get("secret").and_then(|v| v.as_bool()).unwrap_or(false) || kind == Some("secret");
+    if !is_secret {
+        let val = obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ApiError::BadRequest(format!("missing string `value` for `{key}`")))?;
+        return Ok(EnvValue::Plain(val.to_string()));
+    }
+    let allowed_hosts = obj
+        .get("allowed_hosts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let allow_query_param = obj
+        .get("allow_query_param")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let label = obj
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let provided_val = obj
+        .get("value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "••••••••••••");
+    let resolved_val = match provided_val {
+        Some(v) => v.to_string(),
+        None => match existing {
+            Some(EnvValue::Secret { value, .. }) => value.clone(),
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "secret `{key}` requires a non-empty value"
+                )));
+            }
+        },
+    };
+    Ok(EnvValue::Secret {
+        value: resolved_val,
+        secret: true,
+        allowed_hosts,
+        allow_query_param,
+        label,
+    })
 }
 
 pub async fn save_environment(
@@ -310,13 +581,58 @@ pub async fn save_environment(
     if safe_name.is_empty() {
         return Err(ApiError::BadRequest("invalid environment name".to_string()));
     }
+    let existing_vars = ws.environments.get(&safe_name).map(|e| &e.variables);
+    let mut resolved: IndexMap<String, EnvValue> = IndexMap::new();
+    for (k, raw_val) in &payload.variables {
+        let trimmed = k.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let existing = existing_vars.and_then(|m| m.get(trimmed));
+        resolved.insert(
+            trimmed.to_string(),
+            resolve_saved_env_var(trimmed, raw_val, existing)?,
+        );
+    }
     let env_dir = state.workspace_root().join(&ws.config.environments_dir);
     std::fs::create_dir_all(&env_dir).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let content = toml::to_string_pretty(&payload.variables)
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let content =
+        toml::to_string_pretty(&resolved).map_err(|e| ApiError::Internal(e.to_string()))?;
     std::fs::write(env_dir.join(format!("{safe_name}.toml")), content)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({ "saved": true, "name": safe_name })))
+}
+
+pub async fn delete_environment(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let safe_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_name.is_empty() || safe_name != name {
+        return Err(ApiError::BadRequest("invalid environment name".to_string()));
+    }
+    if ws.environments.len() <= 1 && ws.environments.contains_key(&safe_name) {
+        return Err(ApiError::BadRequest(
+            "cannot delete the last remaining environment".to_string(),
+        ));
+    }
+    let path = state
+        .workspace_root()
+        .join(&ws.config.environments_dir)
+        .join(format!("{safe_name}.toml"));
+    if !path.exists() {
+        return Err(ApiError::NotFound(format!(
+            "environment `{safe_name}` not found"
+        )));
+    }
+    std::fs::remove_file(&path).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "deleted": true, "name": safe_name })))
 }
 
 #[derive(Deserialize)]
@@ -476,6 +792,18 @@ pub async fn send_request(
         })
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let content_type_opt = wire_resp
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.clone());
+    if should_store_binary_blob(content_type_opt.as_deref(), &wire_resp.body) {
+        let _ = ctx
+            .flight
+            .store_run_blob(&recorded.id, content_type_opt, wire_resp.body.clone())
+            .await;
+    }
 
     broadcast_run(&state, &recorded);
 
@@ -674,6 +1002,123 @@ pub async fn get_run_airlock(
         None,
     );
     Ok(Json(json!({ "airlock": airlock })))
+}
+
+fn should_store_binary_blob(content_type: Option<&str>, body: &[u8]) -> bool {
+    const MAX_BLOB_BYTES: usize = 5 * 1024 * 1024;
+    if body.is_empty() || body.len() > MAX_BLOB_BYTES {
+        return false;
+    }
+    let is_binary_mime = content_type.is_some_and(|ct| {
+        let lower = ct.to_ascii_lowercase();
+        lower.starts_with("image/")
+            || lower.starts_with("application/pdf")
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
+            || lower.starts_with("application/octet-stream")
+    });
+    is_binary_mime || std::str::from_utf8(body).is_err()
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or("").trim();
+    if base.eq_ignore_ascii_case("image/png") {
+        "png"
+    } else if base.eq_ignore_ascii_case("image/jpeg") {
+        "jpg"
+    } else if base.eq_ignore_ascii_case("image/gif") {
+        "gif"
+    } else if base.eq_ignore_ascii_case("image/webp") {
+        "webp"
+    } else if base.eq_ignore_ascii_case("application/pdf") {
+        "pdf"
+    } else if base.eq_ignore_ascii_case("application/json") {
+        "json"
+    } else if base.starts_with("text/") {
+        "txt"
+    } else {
+        "bin"
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct RunBodyQuery {
+    #[serde(default)]
+    pub download: Option<String>,
+}
+
+impl RunBodyQuery {
+    fn wants_download(&self) -> bool {
+        matches!(
+            self.download.as_deref(),
+            Some(v) if v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes")
+        )
+    }
+}
+
+pub async fn get_run_body(
+    State(state): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<RunBodyQuery>,
+) -> std::result::Result<Response, ApiError> {
+    let ctx = state.context();
+    let (content_type, bytes) = if let Some((ct, blob)) = ctx
+        .flight
+        .get_run_blob(&id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+    {
+        (
+            ct.unwrap_or_else(|| "application/octet-stream".to_string()),
+            blob,
+        )
+    } else {
+        let rec = ctx
+            .flight
+            .get_run(&id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("run `{id}` not found")))?;
+        let ct = rec
+            .res_headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            .map(|h| h.value.clone())
+            .unwrap_or_else(|| "text/plain; charset=utf-8".to_string());
+        (ct, rec.res_body.into_bytes())
+    };
+
+    let base_mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type.as_str())
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+
+    if base_mime != "application/pdf" {
+        builder = builder.header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        );
+    }
+
+    if query.wants_download() {
+        let safe_id: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let ext = extension_for_mime(&base_mime);
+        let disp = format!("attachment; filename=\"run-{safe_id}.{ext}\"");
+        builder = builder.header(header::CONTENT_DISPOSITION, disp);
+    }
+
+    builder
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -1994,6 +2439,50 @@ pub async fn grpc_inspect_handler(
 }
 
 #[derive(Deserialize)]
+pub struct GrpcReflectBody {
+    pub endpoint: String,
+    #[serde(default)]
+    pub metadata: Vec<KeyValue>,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+pub async fn grpc_reflect_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<GrpcReflectBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_spec = payload
+        .env
+        .as_deref()
+        .and_then(|name| ws.environments.get(name))
+        .or_else(|| ws.environments.get(&ws.config.default_env));
+    let timeout_ms = payload.timeout_ms.unwrap_or(10_000).clamp(500, 60_000);
+    let reflection = reflect_grpc_endpoint(
+        Some(&ws.root),
+        &payload.endpoint,
+        &payload.metadata,
+        &payload.auth,
+        env_spec,
+        timeout_ms,
+    )
+    .await;
+    match reflection {
+        Ok(res) => Ok(Json(json!({ "reflection": res }))),
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            Err(ApiError::FirewallBlocked(violations))
+        }
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct GrpcCallBody {
     pub call: GrpcCallRequest,
     #[serde(default)]
@@ -2302,6 +2791,53 @@ pub async fn sandbox_create_enrollment() -> (StatusCode, Json<Value>) {
             "timestamp": chrono::Utc::now().to_rfc3339()
         })),
     )
+}
+
+/// Offline 1x1 PNG test asset for validating binary response rendering in UI and E2E tests.
+pub async fn sandbox_badge_png() -> Response {
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xb0,
+        0x6e, 0xfa, 0xf6, 0x1f, 0x00, 0x05, 0x62, 0x02, 0xb3, 0x9f, 0xe2, 0xd7, 0x5f, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    ([(header::CONTENT_TYPE, "image/png")], PNG_1X1.to_vec()).into_response()
+}
+
+/// Offline minimal PDF receipt for validating PDF preview rendering.
+pub async fn sandbox_receipt_pdf() -> Response {
+    let stream = "BT /F1 14 Tf 24 88 Td (Recon Local Receipt OK) Tj ET\n";
+    let obj4 = format!(
+        "4 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+        stream.len()
+    );
+    let mut pdf = String::from("%PDF-1.4\n");
+    let objs = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        obj4.as_str(),
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ];
+    let mut offsets = Vec::with_capacity(objs.len());
+    for obj in objs {
+        offsets.push(pdf.len());
+        pdf.push_str(obj);
+    }
+    let xref_pos = pdf.len();
+    pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
+    for off in offsets {
+        pdf.push_str(&format!("{off:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!(
+        "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n"
+    ));
+    (
+        [(header::CONTENT_TYPE, "application/pdf")],
+        pdf.into_bytes(),
+    )
+        .into_response()
 }
 
 fn broadcast_run(state: &ServerState, rec: &RunRecord) {

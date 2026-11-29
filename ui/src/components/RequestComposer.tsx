@@ -1,6 +1,23 @@
 import { useState } from 'react';
-import { AlertTriangle, FileCode2, GitCompare, Play, Plus, Save, Shield, Trash2 } from 'lucide-react';
-import type { AssertionSpec, DiscoveredRoute, KeyValue, RequestSpec } from '../types';
+import {
+  AlertTriangle,
+  Code2,
+  FileCode2,
+  GitCompare,
+  Paperclip,
+  Play,
+  Plus,
+  Save,
+  Shield,
+  Trash2,
+} from 'lucide-react';
+import type {
+  AssertionSpec,
+  DiscoveredRoute,
+  KeyValue,
+  MultipartPart,
+  RequestSpec,
+} from '../types';
 import { formatEditorUri, getBodyText, looksLikeCurl, methodColorVar } from '../utils';
 import { CodeEditor } from './CodeEditor';
 
@@ -19,6 +36,7 @@ interface RequestComposerProps {
   onSend: () => void;
   onTwinRun: (envB: string) => void;
   onSave: () => void;
+  onOpenCodeSnippet?: () => void;
   onPasteCurl: (curlCommand: string) => void;
   onOpenDriftTab: () => void;
 }
@@ -38,6 +56,7 @@ export function RequestComposer({
   onSend,
   onTwinRun,
   onSave,
+  onOpenCodeSnippet,
   onPasteCurl,
   onOpenDriftTab,
 }: RequestComposerProps) {
@@ -74,6 +93,22 @@ export function RequestComposer({
           className="bg-transparent font-medium text-[13px] outline-none min-w-0 flex-1"
           placeholder="Request name"
         />
+        {onOpenCodeSnippet && (
+          <button
+            type="button"
+            onClick={onOpenCodeSnippet}
+            className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border cursor-pointer hover:opacity-90"
+            style={{
+              background: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            title="Export cURL, fetch, Python, Rust, Go, HTTPie snippet"
+          >
+            <Code2 className="h-3 w-3" />
+            <span>Code</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={onSave}
@@ -806,8 +841,16 @@ export function RequestComposer({
               className="flex items-center justify-between px-3 py-1.5 border-b text-[11.5px]"
               style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
             >
-              <div className="flex items-center gap-2">
-                {(['none', 'json', 'text'] as const).map((k) => (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['none', 'none'],
+                    ['json', 'json'],
+                    ['text', 'text'],
+                    ['form_url_encoded', 'form'],
+                    ['multipart', 'multipart'],
+                  ] as const
+                ).map(([k, label]) => (
                   <button
                     key={k}
                     type="button"
@@ -823,6 +866,28 @@ export function RequestComposer({
                           ...request,
                           body: { kind: 'text', data: getBodyText(request.body) },
                         });
+                      if (k === 'form_url_encoded')
+                        onChange({
+                          ...request,
+                          body: {
+                            kind: 'form_url_encoded',
+                            data:
+                              request.body.kind === 'form_url_encoded'
+                                ? request.body.data
+                                : [{ key: '', value: '', enabled: true }],
+                          },
+                        });
+                      if (k === 'multipart')
+                        onChange({
+                          ...request,
+                          body: {
+                            kind: 'multipart',
+                            data:
+                              request.body.kind === 'multipart'
+                                ? request.body.data
+                                : [{ name: 'file', value: '' }],
+                          },
+                        });
                     }}
                     className="rounded px-2 py-0.5 capitalize cursor-pointer"
                     style={{
@@ -832,15 +897,31 @@ export function RequestComposer({
                         request.body.kind === k ? 'var(--accent)' : 'var(--text-secondary)',
                     }}
                   >
-                    {k}
+                    {label}
                   </button>
                 ))}
               </div>
             </div>
             {request.body.kind === 'none' ? (
               <div className="flex-1 flex items-center justify-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                This request sends no body. Switch to JSON or Text above to add a payload.
+                This request sends no body. Switch to JSON, Text, Form, or Multipart above.
               </div>
+            ) : request.body.kind === 'form_url_encoded' ? (
+              <KvEditor
+                items={request.body.data}
+                placeholderKey="field"
+                placeholderValue="value"
+                onChange={(next) =>
+                  onChange({ ...request, body: { kind: 'form_url_encoded', data: next } })
+                }
+              />
+            ) : request.body.kind === 'multipart' ? (
+              <MultipartBodyEditor
+                parts={request.body.data}
+                onChange={(next) =>
+                  onChange({ ...request, body: { kind: 'multipart', data: next } })
+                }
+              />
             ) : (
               <div className="flex-1 min-h-0">
                 <CodeEditor
@@ -1109,6 +1190,146 @@ function KvEditor({
       >
         <Plus className="h-3.5 w-3.5" />
         <span>Add Row</span>
+      </button>
+    </div>
+  );
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < buf.length; i += chunkSize) {
+    binary += String.fromCharCode(...buf.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function MultipartBodyEditor({
+  parts,
+  onChange,
+}: {
+  parts: MultipartPart[];
+  onChange: (next: MultipartPart[]) => void;
+}) {
+  return (
+    <div className="p-3 space-y-2 overflow-y-auto">
+      {parts.map((part, idx) => (
+        <div
+          key={idx}
+          className="flex flex-wrap items-center gap-2 rounded border p-2"
+          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <input
+            value={part.name}
+            placeholder="field name"
+            onChange={(e) => {
+              const next = [...parts];
+              next[idx] = { ...part, name: e.target.value };
+              onChange(next);
+            }}
+            className="mono w-32 rounded border px-2 py-1 text-[12px] outline-none"
+            style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+          />
+          {part.is_base64 ? (
+            <div className="flex flex-1 items-center gap-2 text-[11.5px] min-w-[180px]">
+              <span
+                className="mono inline-flex items-center gap-1.5 rounded px-2 py-1 border truncate"
+                style={{
+                  background: 'var(--accent-soft)',
+                  borderColor: 'rgba(94,106,210,0.35)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <Paperclip className="h-3 w-3 shrink-0" />
+                <span className="truncate">{part.filename ?? 'binary-file'}</span>
+                <span className="opacity-70">({part.content_type ?? 'octet-stream'})</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = [...parts];
+                  next[idx] = {
+                    name: part.name,
+                    value: '',
+                    filename: null,
+                    content_type: null,
+                    is_base64: false,
+                  };
+                  onChange(next);
+                }}
+                className="text-[11px] cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Clear file
+              </button>
+            </div>
+          ) : (
+            <input
+              value={part.value}
+              placeholder="text value or attach file →"
+              onChange={(e) => {
+                const next = [...parts];
+                next[idx] = { ...part, value: e.target.value };
+                onChange(next);
+              }}
+              className="mono flex-1 rounded border px-2 py-1 text-[12px] outline-none min-w-[160px]"
+              style={{ background: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+            />
+          )}
+          <label
+            className="flex items-center gap-1 rounded border px-2 py-1 text-[11px] cursor-pointer hover:opacity-90"
+            style={{
+              background: 'var(--bg-canvas)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <Paperclip className="h-3 w-3" />
+            <span>File</span>
+            <input
+              type="file"
+              className="hidden"
+              aria-label={`Attach file for part ${part.name || idx}`}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                void fileToBase64(file).then((b64) => {
+                  const next = [...parts];
+                  next[idx] = {
+                    ...part,
+                    value: b64,
+                    filename: file.name,
+                    content_type: file.type || 'application/octet-stream',
+                    is_base64: true,
+                  };
+                  onChange(next);
+                });
+              }}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={() => onChange(parts.filter((_, i) => i !== idx))}
+            className="p-1 cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={() => onChange([...parts, { name: 'file', value: '' }])}
+        className="flex items-center gap-1 rounded px-2 py-1 text-[11.5px] border cursor-pointer"
+        style={{
+          background: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <Plus className="h-3.5 w-3.5" />
+        <span>Add Part</span>
       </button>
     </div>
   );

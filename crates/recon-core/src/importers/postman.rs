@@ -428,6 +428,7 @@ fn extract_body(val: Option<&Value>) -> BodySpec {
                                     .get("contentType")
                                     .and_then(|c| c.as_str())
                                     .map(ToString::to_string),
+                                is_base64: false,
                             })
                         })
                         .collect()

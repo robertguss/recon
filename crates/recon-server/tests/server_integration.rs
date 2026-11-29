@@ -1451,3 +1451,284 @@ async fn network_cookies_settings_and_hot_workspace_switch_work_end_to_end() {
 
     running.task.abort();
 }
+
+#[tokio::test]
+async fn server_phase10_config_crud_and_binary_blobs() {
+    let dir = tempdir().unwrap();
+    let cfg = WorkspaceConfig {
+        name: "Phase10WS".to_string(),
+        ..WorkspaceConfig::default()
+    };
+    std::fs::write(
+        dir.path().join(".recon.toml"),
+        toml::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("environments")).unwrap();
+    std::fs::create_dir_all(dir.path().join("collections")).unwrap();
+
+    let running = recon_server::start_server(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        dir.path().to_path_buf(),
+        "phase10-salt",
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{}", running.addr);
+    let token = running.session_token.clone();
+
+    let mut local_vars = IndexMap::new();
+    local_vars.insert(
+        "base_url".to_string(),
+        EnvValue::Plain(format!("{base}/_sandbox/local")),
+    );
+    std::fs::write(
+        dir.path().join("environments/local.toml"),
+        toml::to_string_pretty(&local_vars).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("collections/api.http"),
+        "### Health Check\n# @name Health Check\nGET {{base_url}}/v1/students\n",
+    )
+    .unwrap();
+
+    let client = recon_wire::WireClient::new(recon_wire::WireClientConfig::default());
+    let send_api = |method: recon_core::HttpMethod, url: String, json_body: Option<Value>| {
+        let mut req = RequestSpec {
+            id: "api".to_string(),
+            name: "api".to_string(),
+            method,
+            url,
+            headers: vec![recon_core::KeyValue::new("x-recon-token", token.clone())],
+            ..RequestSpec::default()
+        };
+        if let Some(v) = json_body {
+            req.headers.push(recon_core::KeyValue::new(
+                "Content-Type",
+                "application/json",
+            ));
+            req.body = recon_core::BodySpec::Json(v.to_string());
+        }
+        req
+    };
+
+    // 1. Update workspace config & verify persistence.
+    let (r_cfg, t_cfg) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/workspace/config"),
+            Some(json!({
+                "name": "Phase10 Updated",
+                "volatile_paths": ["$.timestamp", "$.trace_id"],
+                "agent_policy": {
+                    "allow_read_only": true,
+                    "allow_local_mutations": true,
+                    "require_approval_for_mutations": true,
+                    "approval_timeout_secs": 30,
+                    "require_approval_envs": ["prod"],
+                    "allow_mutating_envs": ["staging"],
+                    "allow_load_envs": ["local"],
+                    "blocked_hosts": ["169.254.169.254"]
+                }
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let cfg_res = client
+        .send(recon_airlock::inspect_outbound(r_cfg, t_cfg).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(cfg_res.status, 200);
+    let loaded_ws = recon_core::Workspace::load(dir.path()).unwrap();
+    assert_eq!(loaded_ws.config.name, "Phase10 Updated");
+    assert_eq!(loaded_ws.config.agent_policy.approval_timeout_secs, 30);
+    assert!(loaded_ws.config.agent_policy.require_approval_for_mutations);
+    assert_eq!(
+        loaded_ws.config.agent_policy.blocked_hosts,
+        vec!["169.254.169.254".to_string()]
+    );
+
+    // 2. Environment save & delete (and protect deleting last environment).
+    let (r_esave, t_esave) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/environments/save"),
+            Some(json!({
+                "name": "qa",
+                "variables": { "base_url": { "kind": "plain", "value": "https://qa.example.com" } }
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .send(
+                recon_airlock::inspect_outbound(r_esave, t_esave).unwrap(),
+                &[]
+            )
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert!(dir.path().join("environments/qa.toml").exists());
+
+    let (r_edel, t_edel) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Delete,
+            format!("{base}/api/v1/environments/qa"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .send(
+                recon_airlock::inspect_outbound(r_edel, t_edel).unwrap(),
+                &[]
+            )
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert!(!dir.path().join("environments/qa.toml").exists());
+
+    let (r_elast, t_elast) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Delete,
+            format!("{base}/api/v1/environments/local"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .send(
+                recon_airlock::inspect_outbound(r_elast, t_elast).unwrap(),
+                &[]
+            )
+            .await
+            .unwrap()
+            .status,
+        400
+    );
+
+    // 3. Duplicate and rename request.
+    let ws_before = recon_core::Workspace::load(dir.path()).unwrap();
+    let orig_id = ws_before.requests[0].id.clone();
+
+    let (r_dup, t_dup) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/requests/{orig_id}/duplicate"),
+            Some(json!({})),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let dup_res = client
+        .send(recon_airlock::inspect_outbound(r_dup, t_dup).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status, 200);
+    let dup_json: Value = serde_json::from_str(&dup_res.body_text).unwrap();
+    let dup_id = dup_json["request"]["id"].as_str().unwrap().to_string();
+    assert_eq!(dup_json["request"]["name"], "Health Check (Copy)");
+
+    let (r_ren, t_ren) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/requests/{dup_id}/rename"),
+            Some(json!({ "name": "Liveness Probe", "folder": "Ops" })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let ren_res = client
+        .send(recon_airlock::inspect_outbound(r_ren, t_ren).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ren_res.status, 200);
+    let ws_after = recon_core::Workspace::load(dir.path()).unwrap();
+    assert_eq!(ws_after.requests.len(), 2);
+    assert!(
+        ws_after
+            .requests
+            .iter()
+            .any(|r| r.name == "Liveness Probe" && r.folder.as_deref() == Some("Ops"))
+    );
+
+    // 4. Send request to /_sandbox/local/v1/badge.png and fetch binary blob via /api/v1/runs/{id}/body.
+    let badge_req = RequestSpec {
+        id: "badge-test".to_string(),
+        name: "Badge PNG".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{base}/_sandbox/local/v1/badge.png"),
+        ..RequestSpec::default()
+    };
+    let (r_png, t_png) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Post,
+            format!("{base}/api/v1/send"),
+            Some(json!({
+                "request": badge_req,
+                "env": "local"
+            })),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let png_send = client
+        .send(recon_airlock::inspect_outbound(r_png, t_png).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(png_send.status, 200);
+    let png_json: Value = serde_json::from_str(&png_send.body_text).unwrap();
+    let run_id = png_json["run"]["id"].as_str().unwrap();
+
+    let (r_blob, t_blob) = recon_core::template::resolve_request(
+        &send_api(
+            HttpMethod::Get,
+            format!("{base}/api/v1/runs/{run_id}/body?download=1"),
+            None,
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    let blob_res = client
+        .send(
+            recon_airlock::inspect_outbound(r_blob, t_blob).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(blob_res.status, 200);
+    assert!(blob_res.body.starts_with(&[0x89, 0x50, 0x4e, 0x47]));
+    assert!(
+        blob_res
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("x-content-type-options") && h.value == "nosniff")
+    );
+    assert!(blob_res.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("content-disposition")
+            && h.value.contains("attachment")
+            && h.value.contains(".png")
+    }));
+
+    running.task.abort();
+}

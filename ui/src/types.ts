@@ -54,6 +54,7 @@ export interface MultipartPart {
   value: string;
   filename?: string | null;
   content_type?: string | null;
+  is_base64?: boolean;
 }
 
 export type BodySpec =
@@ -258,12 +259,32 @@ export interface SecretViolation {
   message: string;
 }
 
+export interface AgentPolicy {
+  allow_read_only: boolean;
+  allow_local_mutations: boolean;
+  require_approval_for_mutations: boolean;
+  approval_timeout_secs: number;
+  require_approval_envs: string[];
+  allow_mutating_envs: string[];
+  allow_load_envs: string[];
+  blocked_hosts: string[];
+}
+
+export interface WorkspaceConfigView {
+  name: string;
+  default_env: string;
+  volatile_paths: string[];
+  editor_uri_template?: string;
+  agent_policy: AgentPolicy;
+}
+
 export interface WorkspaceSnapshot {
   name: string;
   root: string;
   default_env: string;
   volatile_paths: string[];
   editor_uri_template?: string;
+  agent_policy?: AgentPolicy;
   environments: Record<string, Record<string, EnvVarView>>;
   requests: RequestSpec[];
   runs: RunSummary[];
@@ -752,6 +773,14 @@ export interface GrpcCallRequest {
   auth: AuthConfig;
   timeout_ms: number;
   airlock: boolean;
+  use_reflection?: boolean;
+  descriptor_set_base64?: string | null;
+}
+
+export interface GrpcStreamFrame {
+  index: number;
+  offset_ms: number;
+  payload: unknown;
 }
 
 export interface GrpcCallResponse {
@@ -762,10 +791,17 @@ export interface GrpcCallResponse {
   grpc_message?: string | null;
   total_ms: number;
   messages: unknown[];
+  stream_frames?: GrpcStreamFrame[];
   response_headers: HeaderEntry[];
   response_trailers: HeaderEntry[];
   airlocked: boolean;
   compliance_receipt: ComplianceReceipt;
+}
+
+export interface GrpcReflectionResult {
+  schema: GrpcSchemaSummary;
+  protocol_version: string;
+  descriptor_set_base64: string;
 }
 
 export interface ProviderAvailability {

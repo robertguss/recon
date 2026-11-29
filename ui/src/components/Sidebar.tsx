@@ -5,14 +5,17 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
   Folder,
   FolderSync,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   User,
 } from 'lucide-react';
 import type { DiscoveredRoute, RequestSpec, RunSummary } from '../types';
@@ -23,6 +26,9 @@ interface SidebarProps {
   activeRequestId: string;
   onSelectRequest: (req: RequestSpec) => void;
   onNewRequest: () => void;
+  onDuplicateRequest?: (req: RequestSpec) => void;
+  onRenameRequest?: (req: RequestSpec, name: string) => void;
+  onDeleteRequest?: (req: RequestSpec) => void;
   codeRoutes: DiscoveredRoute[];
   scanning: boolean;
   onScanRepo: (sync: boolean) => void;
@@ -39,6 +45,9 @@ export function Sidebar({
   activeRequestId,
   onSelectRequest,
   onNewRequest,
+  onDuplicateRequest,
+  onRenameRequest,
+  onDeleteRequest,
   codeRoutes,
   scanning,
   onScanRepo,
@@ -51,6 +60,8 @@ export function Sidebar({
 }: SidebarProps) {
   const grouped = groupRequests(requests);
   const [codeExpanded, setCodeExpanded] = useState(true);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
 
   return (
     <aside
@@ -91,25 +102,108 @@ export function Sidebar({
             <div className="space-y-0.5">
               {items.map((req) => {
                 const selected = req.id === activeRequestId;
+                const isRenaming = renamingId === req.id;
+                if (isRenaming) {
+                  return (
+                    <form
+                      key={req.id}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = renameDraft.trim();
+                        if (trimmed && onRenameRequest) {
+                          onRenameRequest(req, trimmed);
+                        }
+                        setRenamingId(null);
+                      }}
+                      className="flex items-center gap-1 rounded px-2 py-1"
+                      style={{ background: 'var(--bg-hover)' }}
+                    >
+                      <input
+                        autoFocus
+                        aria-label="Edit request name"
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') setRenamingId(null);
+                        }}
+                        className="flex-1 min-w-0 rounded border px-1.5 py-0.5 text-[12px] outline-none"
+                        style={{
+                          background: 'var(--bg-canvas)',
+                          borderColor: 'var(--accent)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                    </form>
+                  );
+                }
                 return (
-                  <button
+                  <div
                     key={req.id}
-                    type="button"
-                    onClick={() => onSelectRequest(req)}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left transition-colors cursor-pointer"
+                    className="group flex items-center rounded transition-colors"
                     style={{
                       background: selected ? 'var(--bg-hover)' : 'transparent',
-                      color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
                   >
-                    <span
-                      className="mono w-10 shrink-0 text-[10px] font-semibold"
-                      style={{ color: methodColorVar(req.method) }}
+                    <button
+                      type="button"
+                      onClick={() => onSelectRequest(req)}
+                      className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left cursor-pointer"
+                      style={{
+                        color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      }}
                     >
-                      {req.method}
-                    </span>
-                    <span className="truncate text-[12.5px]">{req.name}</span>
-                  </button>
+                      <span
+                        className="mono w-10 shrink-0 text-[10px] font-semibold"
+                        style={{ color: methodColorVar(req.method) }}
+                      >
+                        {req.method}
+                      </span>
+                      <span className="truncate text-[12.5px]">{req.name}</span>
+                    </button>
+                    {(onDuplicateRequest || onRenameRequest || onDeleteRequest) && (
+                      <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 pr-1 shrink-0">
+                        {onDuplicateRequest && (
+                          <button
+                            type="button"
+                            aria-label="Duplicate request"
+                            title="Duplicate request"
+                            onClick={() => onDuplicateRequest(req)}
+                            className="rounded p-1 hover:opacity-80 cursor-pointer"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                        )}
+                        {onRenameRequest && (
+                          <button
+                            type="button"
+                            aria-label="Rename request"
+                            title="Rename request"
+                            onClick={() => {
+                              setRenamingId(req.id);
+                              setRenameDraft(req.name);
+                            }}
+                            className="rounded p-1 hover:opacity-80 cursor-pointer"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                        )}
+                        {onDeleteRequest && (
+                          <button
+                            type="button"
+                            aria-label="Delete request"
+                            title="Delete request"
+                            onClick={() => onDeleteRequest(req)}
+                            className="rounded p-1 hover:opacity-80 cursor-pointer"
+                            style={{ color: 'var(--danger)' }}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>

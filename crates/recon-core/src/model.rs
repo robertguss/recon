@@ -254,12 +254,15 @@ pub enum AuthConfig {
 pub struct MultipartPart {
     /// Field name.
     pub name: String,
-    /// Text content or placeholder.
+    /// Text content, placeholder, or Base64-encoded bytes when `is_base64 == true`.
     pub value: String,
     /// Optional filename if representing an uploaded file.
     pub filename: Option<String>,
     /// Optional part MIME content type.
     pub content_type: Option<String>,
+    /// True when `value` contains Base64-encoded raw binary bytes.
+    #[serde(default)]
+    pub is_base64: bool,
 }
 
 /// Structured HTTP request body specification.
@@ -568,6 +571,15 @@ pub struct AgentPolicy {
     /// Allow mutating HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) against loopback/local envs.
     #[serde(default = "default_true")]
     pub allow_local_mutations: bool,
+    /// Prompt human operator for live approval before executing mutating MCP requests.
+    #[serde(default)]
+    pub require_approval_for_mutations: bool,
+    /// Seconds to wait for human approval before timing out and denying.
+    #[serde(default = "default_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+    /// Specific named environments that always require human approval before MCP execution.
+    #[serde(default)]
+    pub require_approval_envs: Vec<String>,
     /// Named non-local environments explicitly permitted to accept mutating agent calls.
     #[serde(default)]
     pub allow_mutating_envs: Vec<String>,
@@ -579,11 +591,18 @@ pub struct AgentPolicy {
     pub blocked_hosts: Vec<String>,
 }
 
+fn default_approval_timeout_secs() -> u64 {
+    60
+}
+
 impl Default for AgentPolicy {
     fn default() -> Self {
         Self {
             allow_read_only: true,
             allow_local_mutations: true,
+            require_approval_for_mutations: false,
+            approval_timeout_secs: default_approval_timeout_secs(),
+            require_approval_envs: Vec::new(),
             allow_mutating_envs: Vec::new(),
             allow_load_envs: Vec::new(),
             blocked_hosts: Vec::new(),
@@ -800,6 +819,25 @@ impl Workspace {
     pub fn flight_db_path(&self) -> PathBuf {
         self.root.join(&self.config.flight_db)
     }
+
+    /// Serializes `self.config` and atomically writes `.recon.toml` to disk.
+    pub fn save_config(&self) -> Result<()> {
+        let rendered = toml::to_string_pretty(&self.config).map_err(|e| CoreError::Parse {
+            context: ".recon.toml".to_string(),
+            message: e.to_string(),
+        })?;
+        let dst = self.root.join(".recon.toml");
+        let tmp = self.root.join(".recon.toml.tmp");
+        std::fs::write(&tmp, rendered).map_err(|e| CoreError::Io {
+            path: tmp.display().to_string(),
+            source: e,
+        })?;
+        std::fs::rename(&tmp, &dst).map_err(|e| CoreError::Io {
+            path: dst.display().to_string(),
+            source: e,
+        })?;
+        Ok(())
+    }
 }
 
 fn collect_files_with_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
@@ -896,6 +934,29 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AuthConfig>(hmac_val).unwrap(),
             hmac
+        );
+    }
+
+    #[test]
+    fn workspace_save_config_persists_agent_policy_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::load(dir.path()).unwrap();
+        ws.config.name = "Saved Workspace".to_string();
+        ws.config.agent_policy.require_approval_for_mutations = true;
+        ws.config.agent_policy.approval_timeout_secs = 45;
+        ws.config
+            .agent_policy
+            .require_approval_envs
+            .push("staging".to_string());
+        ws.save_config().unwrap();
+
+        let reloaded = Workspace::load(dir.path()).unwrap();
+        assert_eq!(reloaded.config.name, "Saved Workspace");
+        assert!(reloaded.config.agent_policy.require_approval_for_mutations);
+        assert_eq!(reloaded.config.agent_policy.approval_timeout_secs, 45);
+        assert_eq!(
+            reloaded.config.agent_policy.require_approval_envs,
+            vec!["staging"]
         );
     }
 }

@@ -6,6 +6,7 @@ import { GlobalSearchModal } from './components/GlobalSearchModal';
 import type { AuthVaultTab } from './components/AuthVaultModal';
 import type { NetworkModalTab } from './components/NetworkSettingsModal';
 import type { ProtocolTab } from './components/ProtocolsModal';
+import type { WorkspaceSettingsTab } from './components/WorkspaceSettingsModal';
 import { RequestComposer } from './components/RequestComposer';
 import { ResponseInspector, type ResponseTab } from './components/ResponseInspector';
 import { Sidebar } from './components/Sidebar';
@@ -17,6 +18,9 @@ const AuthVaultModal = lazy(() =>
 );
 const CapsuleModal = lazy(() =>
   import('./components/CapsuleModal').then((m) => ({ default: m.CapsuleModal })),
+);
+const CodeSnippetDrawer = lazy(() =>
+  import('./components/CodeSnippetDrawer').then((m) => ({ default: m.CodeSnippetDrawer })),
 );
 const FlowRunnerModal = lazy(() =>
   import('./components/FlowRunnerModal').then((m) => ({ default: m.FlowRunnerModal })),
@@ -32,6 +36,11 @@ const ProtocolsModal = lazy(() =>
 );
 const ProxyControlModal = lazy(() =>
   import('./components/ProxyControlModal').then((m) => ({ default: m.ProxyControlModal })),
+);
+const WorkspaceSettingsModal = lazy(() =>
+  import('./components/WorkspaceSettingsModal').then((m) => ({
+    default: m.WorkspaceSettingsModal,
+  })),
 );
 import type {
   AirlockOutput,
@@ -154,6 +163,9 @@ export function App() {
   const [protocolTab, setProtocolTab] = useState<ProtocolTab>('sse');
   const [vaultOpen, setVaultOpen] = useState(false);
   const [vaultTab, setVaultTab] = useState<AuthVaultTab>('vault');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<WorkspaceSettingsTab>('environments');
+  const [codeSnippetOpen, setCodeSnippetOpen] = useState(false);
   const [mockActive, setMockActive] = useState(false);
   const [shadowActive, setShadowActive] = useState(false);
   const [firewallViolations, setFirewallViolations] = useState<SecretViolation[] | null>(null);
@@ -498,6 +510,68 @@ export function App() {
     }
   }, [activeRequest, activeTab.tabId, loadWorkspace, showToast]);
 
+  const handleDuplicateRequest = useCallback(
+    async (req: RequestSpec) => {
+      try {
+        const res = await reconApi.duplicateRequest(req.id);
+        openRequestInTab(res.request);
+        await loadWorkspace();
+        showToast(`Duplicated "${req.name}"`);
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [loadWorkspace, openRequestInTab, showToast]
+  );
+
+  const handleRenameRequest = useCallback(
+    async (req: RequestSpec, newName: string) => {
+      try {
+        const res = await reconApi.renameRequest(req.id, newName);
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.request.id === req.id ? { ...tab, request: res.request } : tab
+          )
+        );
+        await loadWorkspace();
+        showToast(`Renamed to "${newName}"`);
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [loadWorkspace, showToast]
+  );
+
+  const handleDeleteRequest = useCallback(
+    async (req: RequestSpec) => {
+      try {
+        await reconApi.deleteRequest(req.id);
+        const fallback = emptyRequest();
+        const fallbackTab = {
+          tabId: `tab-${fallback.id}`,
+          request: fallback,
+          dirty: false,
+        };
+        setTabs((prev) => {
+          const remaining = prev.filter((tab) => tab.request.id !== req.id);
+          if (remaining.length > 0) {
+            if (!remaining.some((t) => t.tabId === activeTabId)) {
+              setActiveTabId(remaining[0].tabId);
+            }
+            return remaining;
+          }
+          setActiveTabId(fallbackTab.tabId);
+          return [fallbackTab];
+        });
+        await loadWorkspace();
+        showToast(`Deleted "${req.name}"`);
+      } catch (e) {
+        showToast(String(e));
+      }
+    },
+    [activeTabId, loadWorkspace, showToast]
+  );
+
   const handlePasteCurl = useCallback(
     async (curlCmd: string) => {
       try {
@@ -728,6 +802,19 @@ export function App() {
     { id: 'search', label: 'Global Flight Recorder Search', hint: '⌘⇧F', run: () => setSearchOpen(true) },
     { id: 'import', label: 'Import cURL / Postman / OpenAPI / HAR', hint: '⌘I', run: () => setImportOpen(true) },
     {
+      id: 'ws-settings',
+      label: 'Open Workspace Settings & Environments',
+      run: () => {
+        setSettingsTab('environments');
+        setSettingsOpen(true);
+      },
+    },
+    {
+      id: 'code-snippet',
+      label: 'Export Code Snippet (cURL / fetch / Python / Rust / Go)',
+      run: () => setCodeSnippetOpen(true),
+    },
+    {
       id: 'theme',
       label: `Switch to ${theme === 'dark' ? 'Light' : 'Obsidian Dark'} Theme`,
       run: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
@@ -760,6 +847,10 @@ export function App() {
           setNetworkTab('cookies');
           setNetworkOpen(true);
         }}
+        onOpenSettings={() => {
+          setSettingsTab('environments');
+          setSettingsOpen(true);
+        }}
         environments={envs}
         activeEnv={activeEnv}
         onSelectEnv={setActiveEnv}
@@ -786,6 +877,9 @@ export function App() {
           activeRequestId={activeRequest.id}
           onSelectRequest={openRequestInTab}
           onNewRequest={handleNewTab}
+          onDuplicateRequest={(req) => void handleDuplicateRequest(req)}
+          onRenameRequest={(req, name) => void handleRenameRequest(req, name)}
+          onDeleteRequest={(req) => void handleDeleteRequest(req)}
           codeRoutes={codeRoutes}
           scanning={scanning}
           onScanRepo={(sync) => void handleScanRepo(sync)}
@@ -841,6 +935,7 @@ export function App() {
                 onSend={() => void handleSend(false)}
                 onTwinRun={(envB) => void handleTwin(envB)}
                 onSave={() => void handleSave()}
+                onOpenCodeSnippet={() => setCodeSnippetOpen(true)}
                 onPasteCurl={(c) => void handlePasteCurl(c)}
                 onOpenDriftTab={() => setRespTab('drift')}
               />
@@ -980,6 +1075,23 @@ export function App() {
             initialTab={networkTab}
             onClose={() => setNetworkOpen(false)}
             onUpdated={setNetworkStatus}
+          />
+        )}
+        {settingsOpen && (
+          <WorkspaceSettingsModal
+            open={settingsOpen}
+            initialTab={settingsTab}
+            workspace={ws}
+            onClose={() => setSettingsOpen(false)}
+            onSaved={loadWorkspace}
+          />
+        )}
+        {codeSnippetOpen && (
+          <CodeSnippetDrawer
+            open={codeSnippetOpen}
+            request={activeRequest}
+            activeEnv={activeEnv}
+            onClose={() => setCodeSnippetOpen(false)}
           />
         )}
       </Suspense>

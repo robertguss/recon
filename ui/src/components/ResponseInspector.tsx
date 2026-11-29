@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bug, CheckCircle2, KeyRound, ShieldCheck, Star, XCircle } from 'lucide-react';
+import {
+  Bug,
+  CheckCircle2,
+  Download,
+  KeyRound,
+  ShieldCheck,
+  Star,
+  XCircle,
+} from 'lucide-react';
 import { reconApi } from '../api/client';
 import type {
   AirlockOutput,
@@ -26,6 +34,7 @@ import { WaterfallView } from './WaterfallView';
 export type ResponseTab =
   | 'pretty'
   | 'table'
+  | 'hex'
   | 'diff'
   | 'drift'
   | 'waterfall'
@@ -85,6 +94,10 @@ export function ResponseInspector({
   const [filteredBody, setFilteredBody] = useState<string | null>(null);
   const [jsonPathError, setJsonPathError] = useState<string | null>(null);
   const [showJwtPopover, setShowJwtPopover] = useState(false);
+  const [showFullBody, setShowFullBody] = useState(false);
+  const [hexBytes, setHexBytes] = useState<Uint8Array | null>(null);
+  const [hexOffset, setHexOffset] = useState(0);
+  const [hexError, setHexError] = useState<string | null>(null);
 
   const visibleBodyRaw = useMemo(() => {
     if (!run) return '';
@@ -92,6 +105,44 @@ export function ResponseInspector({
   }, [run, airlock, demoBlur]);
 
   const prettyText = useMemo(() => formatPrettyJson(visibleBodyRaw), [visibleBodyRaw]);
+
+  const contentType = useMemo(() => {
+    const hdr = run?.res_headers.find((h) => h.name.toLowerCase() === 'content-type');
+    return hdr?.value ?? '';
+  }, [run]);
+
+  const isImageMime = /^image\/(png|jpe?g|gif|webp|bmp|ico)/i.test(contentType);
+  const isPdfMime = /^application\/pdf/i.test(contentType);
+  const isBinaryMime =
+    isImageMime ||
+    isPdfMime ||
+    /^(audio\/|video\/|application\/octet-stream)/i.test(contentType);
+
+  useEffect(() => {
+    setShowFullBody(false);
+    setHexBytes(null);
+    setHexOffset(0);
+    setHexError(null);
+  }, [run?.id]);
+
+  useEffect(() => {
+    if (activeTab !== 'hex' || !run?.id || hexBytes !== null) return;
+    let cancelled = false;
+    void fetch(reconApi.runBodyUrl(run.id))
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.arrayBuffer();
+      })
+      .then((buf) => {
+        if (!cancelled) setHexBytes(new Uint8Array(buf));
+      })
+      .catch((e) => {
+        if (!cancelled) setHexError(String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, run?.id, hexBytes]);
 
   useEffect(() => {
     setFilteredBody(null);
@@ -205,6 +256,20 @@ export function ResponseInspector({
 
           {run && (
             <>
+              <a
+                href={reconApi.runBodyUrl(run.id, true)}
+                download
+                className="flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:opacity-90"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+                title="Download raw response body"
+              >
+                <Download className="h-3 w-3" />
+                <span>Download</span>
+              </a>
               <button
                 type="button"
                 onClick={onOpenCapsule}
@@ -339,6 +404,7 @@ export function ResponseInspector({
           [
             ['pretty', 'Pretty'],
             ['table', 'Table'],
+            ['hex', 'Hex'],
             [
               'diff',
               effectiveDiff && !effectiveDiff.identical
@@ -376,9 +442,123 @@ export function ResponseInspector({
       {/* Tab Content */}
       <div className="flex-1 min-h-0 overflow-hidden">
         {activeTab === 'pretty' && (
-          <CodeEditor value={filteredBody ?? prettyText} readOnly isJson />
+          run && isImageMime ? (
+            <div className="h-full overflow-auto p-4 flex flex-col items-center justify-center gap-3">
+              <img
+                src={reconApi.runBodyUrl(run.id)}
+                alt="Response image preview"
+                className="max-h-[380px] max-w-full rounded border object-contain"
+                style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)' }}
+              />
+              <div className="mono flex items-center gap-3 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                <span>{contentType || 'image/*'}</span>
+                <span>{formatBytes(decodedBytes)}</span>
+                <a
+                  href={reconApi.runBodyUrl(run.id, true)}
+                  download
+                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent)' }}
+                >
+                  <Download className="h-3 w-3" />
+                  Download
+                </a>
+              </div>
+            </div>
+          ) : run && isPdfMime ? (
+            <div className="h-full flex flex-col">
+              <iframe
+                src={reconApi.runBodyUrl(run.id)}
+                title="PDF Response Preview"
+                className="flex-1 w-full border-0 bg-white"
+              />
+            </div>
+          ) : run && isBinaryMime ? (
+            <div className="h-full flex flex-col items-center justify-center gap-3 p-6 text-[12px]">
+              <div className="mono" style={{ color: 'var(--text-primary)' }}>
+                Binary payload ({contentType || 'application/octet-stream'}) • {formatBytes(decodedBytes)}
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={reconApi.runBodyUrl(run.id, true)}
+                  download
+                  className="inline-flex items-center gap-1 rounded border px-3 py-1"
+                  style={{
+                    background: 'var(--accent)',
+                    borderColor: 'var(--accent)',
+                    color: '#fff',
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Download Binary</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => onTabChange('hex')}
+                  className="rounded border px-3 py-1 cursor-pointer"
+                  style={{
+                    background: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  Inspect Hex
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col h-full">
+              {!showFullBody && prettyText.length > 524_288 && (
+                <div
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 border-b text-[11.5px]"
+                  style={{
+                    background: 'var(--warning-soft)',
+                    borderColor: 'rgba(242,184,75,0.35)',
+                    color: 'var(--warning)',
+                  }}
+                >
+                  <span>
+                    Response is {formatBytes(prettyText.length)} — preview truncated at 512 KiB for responsiveness.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowFullBody(true)}
+                      className="underline cursor-pointer"
+                    >
+                      Show Full
+                    </button>
+                    {run && (
+                      <a href={reconApi.runBodyUrl(run.id, true)} download className="underline">
+                        Download Raw
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div className="flex-1 min-h-0">
+                <CodeEditor
+                  value={
+                    filteredBody ??
+                    (!showFullBody && prettyText.length > 524_288
+                      ? prettyText.slice(0, 524_288)
+                      : prettyText)
+                  }
+                  readOnly
+                  isJson
+                />
+              </div>
+            </div>
+          )
         )}
         {activeTab === 'table' && <DataTableView rawBody={visibleBodyRaw} />}
+        {activeTab === 'hex' && (
+          <HexDumpView
+            bytes={hexBytes}
+            error={hexError}
+            offset={hexOffset}
+            onOffsetChange={setHexOffset}
+          />
+        )}
         {activeTab === 'diff' && (
           <SemanticDiffView
             title={diffTitle}
@@ -460,5 +640,86 @@ export function ResponseInspector({
         </span>
       </div>
     </section>
+  );
+}
+
+const HEX_PAGE_SIZE = 256;
+
+function HexDumpView({
+  bytes,
+  error,
+  offset,
+  onOffsetChange,
+}: {
+  bytes: Uint8Array | null;
+  error: string | null;
+  offset: number;
+  onOffsetChange: (next: number) => void;
+}) {
+  if (error) {
+    return (
+      <div className="p-4 text-[12px]" style={{ color: 'var(--danger)' }}>
+        Failed loading raw bytes: {error}
+      </div>
+    );
+  }
+  if (!bytes) {
+    return (
+      <div className="p-4 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+        Loading hex bytes…
+      </div>
+    );
+  }
+
+  const total = bytes.length;
+  const page = bytes.subarray(offset, Math.min(total, offset + HEX_PAGE_SIZE));
+  const lines: string[] = [];
+  for (let i = 0; i < page.length; i += 16) {
+    const row = page.subarray(i, i + 16);
+    const addr = (offset + i).toString(16).padStart(8, '0');
+    const hexCols = Array.from(row, (b) => b.toString(16).padStart(2, '0'))
+      .join(' ')
+      .padEnd(16 * 3 - 1, ' ');
+    const ascii = Array.from(row, (b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');
+    lines.push(`${addr}  ${hexCols}  |${ascii}|`);
+  }
+
+  return (
+    <div className="flex flex-col h-full">
+      <div
+        className="flex items-center justify-between px-3 py-1.5 border-b text-[11.5px]"
+        style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-sidebar)' }}
+      >
+        <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+          Showing bytes {offset}..{Math.min(total, offset + HEX_PAGE_SIZE)} of {total}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={offset === 0}
+            onClick={() => onOffsetChange(Math.max(0, offset - HEX_PAGE_SIZE))}
+            className="rounded border px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-40"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+          >
+            Prev 256B
+          </button>
+          <button
+            type="button"
+            disabled={offset + HEX_PAGE_SIZE >= total}
+            onClick={() => onOffsetChange(offset + HEX_PAGE_SIZE)}
+            className="rounded border px-2 py-0.5 text-[11px] cursor-pointer disabled:opacity-40"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+          >
+            Next 256B
+          </button>
+        </div>
+      </div>
+      <pre
+        className="mono flex-1 overflow-auto p-3 text-[11.5px] leading-relaxed"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        {lines.join('\n') || '(0 bytes)'}
+      </pre>
+    </div>
   );
 }

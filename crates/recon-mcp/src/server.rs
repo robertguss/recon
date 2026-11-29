@@ -1320,6 +1320,7 @@ async fn call_tool(
                     auth: Default::default(),
                     timeout_ms: 15_000,
                     airlock: true,
+                    ..GrpcCallRequest::default()
                 },
                 env,
                 &ctx.mask_engine,

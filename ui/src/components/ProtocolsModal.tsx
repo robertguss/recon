@@ -96,6 +96,8 @@ export function ProtocolsModal({
   const [grpcEndpoint, setGrpcEndpoint] = useState('http://127.0.0.1:50051');
   const [grpcProtoFiles, setGrpcProtoFiles] = useState('proto/greeter.proto');
   const [grpcSchema, setGrpcSchema] = useState<GrpcSchemaSummary | null>(null);
+  const [grpcDescriptorB64, setGrpcDescriptorB64] = useState<string | null>(null);
+  const [grpcReflectionVer, setGrpcReflectionVer] = useState<string | null>(null);
   const [grpcService, setGrpcService] = useState('');
   const [grpcMethod, setGrpcMethod] = useState('');
   const [grpcJson, setGrpcJson] = useState('{\n  "name": "Elena Vance"\n}');
@@ -283,9 +285,30 @@ export function ProtocolsModal({
         .filter(Boolean);
       const res = await reconApi.grpcInspect(files);
       setGrpcSchema(res.schema);
+      setGrpcDescriptorB64(null);
+      setGrpcReflectionVer(null);
       if (res.schema.methods.length > 0) {
         setGrpcService(res.schema.methods[0].service);
         setGrpcMethod(res.schema.methods[0].method);
+      }
+    } catch (e) {
+      handleApiError(e);
+    } finally {
+      setGrpcBusy(false);
+    }
+  };
+
+  const reflectGrpc = async () => {
+    setGrpcBusy(true);
+    setError(null);
+    try {
+      const res = await reconApi.grpcReflect(grpcEndpoint.trim(), activeEnv);
+      setGrpcSchema(res.reflection.schema);
+      setGrpcDescriptorB64(res.reflection.descriptor_set_base64);
+      setGrpcReflectionVer(res.reflection.protocol_version);
+      if (res.reflection.schema.methods.length > 0) {
+        setGrpcService(res.reflection.schema.methods[0].service);
+        setGrpcMethod(res.reflection.schema.methods[0].method);
       }
     } catch (e) {
       handleApiError(e);
@@ -306,7 +329,7 @@ export function ProtocolsModal({
       const res = await reconApi.grpcCall(
         {
           endpoint: grpcEndpoint.trim(),
-          proto_files: files,
+          proto_files: grpcDescriptorB64 ? [] : files,
           include_dirs: [],
           service: grpcService.trim(),
           method: grpcMethod.trim(),
@@ -315,6 +338,8 @@ export function ProtocolsModal({
           auth: { kind: 'none' },
           timeout_ms: 15000,
           airlock,
+          use_reflection: grpcDescriptorB64 !== null || files.length === 0,
+          descriptor_set_base64: grpcDescriptorB64,
         },
         activeEnv,
       );
@@ -922,21 +947,44 @@ export function ProtocolsModal({
                     color: 'var(--text-primary)',
                   }}
                 />
-                <button
-                  type="button"
-                  disabled={grpcBusy}
-                  onClick={() => void inspectGrpc()}
-                  className="sm:col-span-3 flex items-center justify-center gap-1.5 rounded px-2.5 py-1.5 text-[12px] border cursor-pointer disabled:opacity-50"
-                  style={{
-                    background: 'var(--bg-surface)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <Cpu className="h-3.5 w-3.5" />
-                  <span>Inspect .proto</span>
-                </button>
+                <div className="sm:col-span-3 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={grpcBusy}
+                    onClick={() => void inspectGrpc()}
+                    className="flex-1 flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[11.5px] border cursor-pointer disabled:opacity-50"
+                    style={{
+                      background: 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    <span>Inspect .proto</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={grpcBusy}
+                    onClick={() => void reflectGrpc()}
+                    className="flex-1 flex items-center justify-center gap-1 rounded px-2 py-1.5 text-[11.5px] border cursor-pointer disabled:opacity-50"
+                    style={{
+                      background: 'var(--accent-soft)',
+                      borderColor: 'rgba(94,106,210,0.35)',
+                      color: 'var(--accent)',
+                    }}
+                    title="Discover services dynamically via gRPC Server Reflection (v1 / v1alpha)"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Reflect</span>
+                  </button>
+                </div>
               </div>
+
+              {grpcReflectionVer && (
+                <div className="mono text-[11px]" style={{ color: 'var(--airlock)' }}>
+                  Discovered via live Server Reflection ({grpcReflectionVer}) • {grpcSchema?.services.length ?? 0} service(s)
+                </div>
+              )}
 
               {grpcSchema && (
                 <div className="flex flex-wrap items-center gap-2">
@@ -1041,9 +1089,29 @@ export function ProtocolsModal({
                       Airlock: {grpcResponse.compliance_receipt.fields_masked} masked
                     </span>
                   </div>
-                  <pre className="mono text-[11.5px] max-h-52 overflow-y-auto whitespace-pre-wrap break-words">
-                    {JSON.stringify(grpcResponse.messages, null, 2)}
-                  </pre>
+                  {grpcResponse.stream_frames && grpcResponse.stream_frames.length > 0 ? (
+                    <div className="space-y-2 max-h-60 overflow-y-auto">
+                      {grpcResponse.stream_frames.map((frame) => (
+                        <div
+                          key={frame.index}
+                          className="rounded border p-2 space-y-1"
+                          style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="mono flex items-center justify-between text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                            <span>Frame #{frame.index + 1}</span>
+                            <span style={{ color: 'var(--airlock)' }}>+{frame.offset_ms.toFixed(1)}ms</span>
+                          </div>
+                          <pre className="mono text-[11.5px] whitespace-pre-wrap break-words">
+                            {JSON.stringify(frame.payload, null, 2)}
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <pre className="mono text-[11.5px] max-h-52 overflow-y-auto whitespace-pre-wrap break-words">
+                      {JSON.stringify(grpcResponse.messages, null, 2)}
+                    </pre>
+                  )}
                 </div>
               )}
             </div>

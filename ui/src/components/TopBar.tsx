@@ -12,6 +12,7 @@ import {
   Moon,
   Radio,
   Search,
+  Settings,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ interface TopBarProps {
   cookiesCount: number;
   proxyActive: boolean;
   onOpenNetwork: () => void;
+  onOpenSettings?: () => void;
   environments: string[];
   activeEnv: string;
   onSelectEnv: (env: string) => void;
@@ -54,6 +56,7 @@ export function TopBar({
   cookiesCount,
   proxyActive,
   onOpenNetwork,
+  onOpenSettings,
   environments,
   activeEnv,
   onSelectEnv,
@@ -390,6 +393,24 @@ export function TopBar({
           <KeyRound className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">Vault</span>
         </button>
+
+        {onOpenSettings && (
+          <button
+            type="button"
+            aria-label="Workspace Settings"
+            onClick={onOpenSettings}
+            className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+            style={{
+              background: 'var(--bg-surface)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+            title="Workspace Settings: Environments, Volatile Paths & Agent Policy"
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+        )}
 
         <button
           type="button"

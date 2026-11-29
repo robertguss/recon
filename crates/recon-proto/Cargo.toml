@@ -10,6 +10,7 @@ description = "Modern protocol suite for Recon: SSE & AI/LLM stream inspector, W
 workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 flate2.workspace = true
@@ -20,6 +21,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
+prost-types.workspace = true
 protox.workspace = true
 recon-airlock.workspace = true
 recon-auth.workspace = true

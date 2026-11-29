@@ -252,15 +252,6 @@ pub fn resolve_request(
             let boundary = format!("----ReconBoundary{}", Uuid::new_v4().simple());
             let mut bytes = Vec::new();
             for part in parts {
-                let val = resolve_string(
-                    &part.value,
-                    env,
-                    overrides,
-                    TaintOrigin::Body,
-                    Some(&part.name),
-                    &req.taint_scopes,
-                    &mut taints,
-                );
                 bytes.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
                 if let Some(filename) = &part.filename {
                     bytes.extend_from_slice(
@@ -280,7 +271,27 @@ pub fn resolve_request(
                     bytes.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
                 }
                 bytes.extend_from_slice(b"\r\n");
-                bytes.extend_from_slice(val.as_bytes());
+                if part.is_base64 {
+                    let decoded =
+                        STANDARD
+                            .decode(part.value.trim())
+                            .map_err(|e| CoreError::Parse {
+                                context: format!("body.multipart.{}", part.name),
+                                message: e.to_string(),
+                            })?;
+                    bytes.extend_from_slice(&decoded);
+                } else {
+                    let val = resolve_string(
+                        &part.value,
+                        env,
+                        overrides,
+                        TaintOrigin::Body,
+                        Some(&part.name),
+                        &req.taint_scopes,
+                        &mut taints,
+                    );
+                    bytes.extend_from_slice(val.as_bytes());
+                }
                 bytes.extend_from_slice(b"\r\n");
             }
             bytes.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -520,5 +531,53 @@ mod tests {
         assert_eq!(taints[0].label, "STRIPE_LIVE_KEY");
         assert_eq!(taints[0].allowed_hosts, vec!["api.stripe.com"]);
         assert_eq!(taints[0].origin, TaintOrigin::Header);
+    }
+
+    #[test]
+    fn multipart_decodes_base64_file_parts_without_corruption() {
+        let raw_bytes = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let encoded = STANDARD.encode(&raw_bytes);
+        let req = RequestSpec {
+            id: "up".to_string(),
+            name: "Upload".to_string(),
+            method: HttpMethod::Post,
+            url: "http://127.0.0.1:8080/upload".to_string(),
+            body: BodySpec::Multipart(vec![
+                crate::model::MultipartPart {
+                    name: "label".to_string(),
+                    value: "{{tag}}".to_string(),
+                    filename: None,
+                    content_type: None,
+                    is_base64: false,
+                },
+                crate::model::MultipartPart {
+                    name: "file".to_string(),
+                    value: encoded,
+                    filename: Some("badge.png".to_string()),
+                    content_type: Some("image/png".to_string()),
+                    is_base64: true,
+                },
+            ]),
+            ..RequestSpec::default()
+        };
+
+        let mut env = EnvironmentSpec {
+            name: "local".to_string(),
+            variables: IndexMap::new(),
+        };
+        env.variables
+            .insert("tag".to_string(), EnvValue::Plain("avatar".to_string()));
+
+        let (resolved, _) = resolve_request(&req, Some(&env), None).unwrap();
+        assert!(
+            resolved
+                .body
+                .windows(raw_bytes.len())
+                .any(|w| w == raw_bytes)
+        );
+        let body_lossy = String::from_utf8_lossy(&resolved.body);
+        assert!(body_lossy.contains("filename=\"badge.png\""));
+        assert!(body_lossy.contains("Content-Type: image/png"));
+        assert!(body_lossy.contains("avatar"));
     }
 }
