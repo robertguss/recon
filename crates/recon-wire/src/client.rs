@@ -205,22 +205,16 @@ impl WireClient {
                 message: e.to_string(),
             })?
             .collect();
-        let target_addr = resolved_addrs
-            .first()
-            .copied()
-            .ok_or_else(|| WireError::Dns {
+        if resolved_addrs.is_empty() {
+            return Err(WireError::Dns {
                 host: host.to_string(),
                 message: "lookup returned zero addresses".to_string(),
-            })?;
+            });
+        }
         let dns_ms = elapsed_ms(dns_start);
 
         let tcp_start = Instant::now();
-        let tcp = TcpStream::connect(target_addr)
-            .await
-            .map_err(|e| WireError::Tcp {
-                addr: target_addr.to_string(),
-                message: e.to_string(),
-            })?;
+        let tcp = connect_any_addr(&resolved_addrs).await?;
         let _ = tcp.set_nodelay(true);
         let tcp_ms = elapsed_ms(tcp_start);
 
@@ -538,4 +532,24 @@ fn origin_key(url: &Url) -> String {
 
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1_000.0
+}
+
+async fn connect_any_addr(addrs: &[SocketAddr]) -> Result<TcpStream> {
+    let mut last_err: Option<(SocketAddr, std::io::Error)> = None;
+    for &addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some((addr, err)),
+        }
+    }
+    if let Some((addr, err)) = last_err {
+        return Err(WireError::Tcp {
+            addr: addr.to_string(),
+            message: err.to_string(),
+        });
+    }
+    Err(WireError::Tcp {
+        addr: "<empty>".to_string(),
+        message: "lookup returned zero addresses".to_string(),
+    })
 }

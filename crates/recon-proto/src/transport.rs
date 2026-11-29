@@ -52,17 +52,17 @@ pub(crate) async fn open_http_stream(
         })?;
 
     let addr_str = format!("{host}:{port}");
-    let target_addr: SocketAddr = tokio::net::lookup_host(&addr_str)
+    let resolved_addrs: Vec<SocketAddr> = tokio::net::lookup_host(&addr_str)
         .await
         .map_err(|e| ProtoError::Transport(format!("DNS lookup `{host}` failed: {e}")))?
-        .next()
-        .ok_or_else(|| {
-            ProtoError::Transport(format!("DNS returned zero addresses for `{host}`"))
-        })?;
+        .collect();
+    if resolved_addrs.is_empty() {
+        return Err(ProtoError::Transport(format!(
+            "DNS returned zero addresses for `{host}`"
+        )));
+    }
 
-    let tcp = TcpStream::connect(target_addr)
-        .await
-        .map_err(|e| ProtoError::Transport(format!("TCP connect `{target_addr}` failed: {e}")))?;
+    let tcp = connect_any_addr(&resolved_addrs).await?;
     let _ = tcp.set_nodelay(true);
 
     let path_and_query = match url.query() {
@@ -253,4 +253,22 @@ pub(crate) fn header_map_to_entries(map: &http::HeaderMap) -> Vec<HeaderEntry> {
             })
         })
         .collect()
+}
+
+async fn connect_any_addr(addrs: &[SocketAddr]) -> Result<TcpStream> {
+    let mut last_err: Option<(SocketAddr, std::io::Error)> = None;
+    for &addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some((addr, err)),
+        }
+    }
+    if let Some((addr, err)) = last_err {
+        return Err(ProtoError::Transport(format!(
+            "TCP connect `{addr}` failed: {err}"
+        )));
+    }
+    Err(ProtoError::Transport(
+        "DNS lookup returned zero addresses".to_string(),
+    ))
 }
