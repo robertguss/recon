@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
 ### Added
 - **Phase 5 — Auth, Secrets & Age Crypto Vault (`recon-auth`):**
   - `recon-auth`: Git-committed X25519 Age encrypted team vault (`.recon.secrets.age` + gitignored `.recon/vault.key` / `RECON_AGE_KEY`), multi-recipient keygen/rekeying (`recon vault`), and pluggable secret URI resolution (`age://`, `env://`, `file://`, `op://`, `keychain://`) feeding full `TaintSpan` provenance into Recon's Outbound Secret Firewall.
@@ -18,10 +20,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Unified `recon-auth` (`age://`, OAuth2, AWS SigV4, HMAC) across all `recon-proto` protocol engines (SSE, WebSocket, GraphQL, gRPC).
   - Dual-stack TCP fallback in `recon-wire` and `recon-proto` for reliable CI loopback networking.
   - Interactive UI **PKCE Loopback Login** (`/api/v1/auth/oauth2/pkce/start`, `/_sandbox/oauth/authorize`) and **Team Recipients** (`POST /api/v1/vault/recipients`) inside `AuthVaultModal`.
-
-## [0.1.0] - 2026-11-29
-
-### Added
 - **Phase 1 — Core HTTP, Safety & Cockpit:**
   - `recon-core`: Git-native `.http` parser/serializer, semantic JSON diffing, importers (`curl`, Postman v2.1, Insomnia v4, Bruno `.bru`, OpenAPI 3, HAR), and 6-language DTO/client generation (`TypeScript`, `Rust`, `Python`, `Go`, `Elixir`, `SQL DDL`).
   - `recon-airlock`: Typestate-enforced **Outbound Secret Leak Firewall** (`inspect_outbound`) and deterministic `maskkeel`-compatible HMAC-SHA256 PII pseudonymization (`MASKKEEL_SALT`) with Zero-PII verification and `ComplianceReceipt`.

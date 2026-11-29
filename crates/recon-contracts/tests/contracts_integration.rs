@@ -344,7 +344,8 @@ async fn bug_capsule_zero_pii_tamper_evidence_and_wiremock_replay() {
         "elena.original@westminster.edu",
         "westminster.edu",
         "123-45-6789",
-        "503",
+        "(503) 555-0182",
+        "555-0182",
         "sk_live_supersecret_999",
         "sk_live_leaked",
         "secret_cookie_123",
@@ -358,6 +359,12 @@ async fn bug_capsule_zero_pii_tamper_evidence_and_wiremock_replay() {
             "raw sensitive value `{secret_or_pii}` leaked into Markdown report"
         );
     }
+
+    let masked_json: serde_json::Value =
+        serde_json::from_str(&capsule.airlocked_response_body).unwrap();
+    let masked_phone = masked_json["student"]["phone"].as_str().unwrap();
+    assert_ne!(masked_phone, "(503) 555-0182");
+    assert!(!masked_phone.contains("555-0182"));
 
     let ok_verif = verify_capsule(&capsule);
     assert!(ok_verif.valid, "findings: {:?}", ok_verif.findings);
