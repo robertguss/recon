@@ -68,7 +68,7 @@ Native Tauri v2 Desktop installers (`.dmg`, `.AppImage`, `.deb`, `.rpm`, `.msi`,
 ## GitHub Actions CI Drop-In
 
 ```yaml
-- uses: robertguss/recon@v0.2.0
+- uses: robertguss/recon@v0.3.0
   with:
     env: staging
     mode: both

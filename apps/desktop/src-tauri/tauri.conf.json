@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Recon",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "dev.recon.desktop",
   "build": {
     "frontendDist": "../../../ui/dist"
@@ -17,7 +17,7 @@
     "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "Local-first, code-aware & agent-safe API engineering studio",
-    "longDescription": "Recon combines Git-native .http collections, SQLite Flight Recorder, maskkeel PII Airlock, Outbound Secret Firewall, Age encrypted vault, Rhai scripting, Cookie Jar/mTLS/Proxy controls, OpenAPI 3.1/SARIF/JUnit reporters, a native workspace switcher, SSE/WS/GraphQL/gRPC protocols, and a 23-tool MCP server.",
+    "longDescription": "Recon combines Git-native .http collections, Git branch API diff, SQLite Flight Recorder, maskkeel PII Airlock with custom compliance rules and audit bundles, Outbound Secret Firewall, Age encrypted vault, Rhai scripting, Cookie Jar/mTLS/Proxy controls, OpenAPI 3.1/SARIF/JUnit reporters, binary/multipart inspection, SSE/WS/GraphQL/gRPC with Server Reflection, and an MCP 2.0 server with resources, prompts, and Human-in-the-Loop approval gates.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
