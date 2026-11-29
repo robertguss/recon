@@ -501,5 +501,216 @@ async fn server_enforces_csrf_firewall_and_runs_sandbox_twin() {
         .unwrap();
     assert_eq!(sx_res.status, 200);
 
+    // 7. Phase 4 API routes against built-in offline sandboxes (SSE/AI, WebSocket, GraphQL, gRPC inspect)
+    let sse_api = RequestSpec {
+        id: "api-sse".to_string(),
+        name: "SSE AI Stream".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/sse/stream"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "env": "local",
+                "request": {
+                    "id": "ai-stream",
+                    "name": "AI Stream",
+                    "method": "POST",
+                    "url": "{{base_url}}/v1/ai/stream"
+                },
+                "config": { "max_events": 20, "timeout_ms": 5000, "airlock": true }
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rsse, tsse) = recon_core::template::resolve_request(&sse_api, None, None).unwrap();
+    let sse_res = client
+        .send(recon_airlock::inspect_outbound(rsse, tsse).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status, 200);
+    assert!(!sse_res.body_text.contains("elena@westminster.edu"));
+    let sse_json: Value = serde_json::from_str(&sse_res.body_text).unwrap();
+    assert_eq!(sse_json["report"]["airlocked"], true);
+    assert!(!sse_json["report"]["events"].as_array().unwrap().is_empty());
+
+    // WebSocket connect -> send -> status -> close
+    let ws_url = format!("ws://{}/_sandbox/ws/echo", running.addr);
+    let ws_conn_api = RequestSpec {
+        id: "api-ws-conn".to_string(),
+        name: "WS Connect".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/ws/connect"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({ "url": ws_url, "env": "local", "airlock": true }).to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rwc, twc) = recon_core::template::resolve_request(&ws_conn_api, None, None).unwrap();
+    let wc_res = client
+        .send(recon_airlock::inspect_outbound(rwc, twc).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(wc_res.status, 200);
+    let wc_json: Value = serde_json::from_str(&wc_res.body_text).unwrap();
+    assert_eq!(wc_json["connected"], true);
+
+    let ws_send_api = RequestSpec {
+        id: "api-ws-send".to_string(),
+        name: "WS Send".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/ws/send"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({ "message": "hello elena.original@westminster.edu" }).to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rws, tws) = recon_core::template::resolve_request(&ws_send_api, None, None).unwrap();
+    let ws_res = client
+        .send(recon_airlock::inspect_outbound(rws, tws).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ws_res.status, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let ws_stat_api = RequestSpec {
+        id: "api-ws-stat".to_string(),
+        name: "WS Status".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{base}/api/v1/ws/status"),
+        ..RequestSpec::default()
+    };
+    let (rwst, twst) = recon_core::template::resolve_request(&ws_stat_api, None, None).unwrap();
+    let wst_res = client
+        .send(recon_airlock::inspect_outbound(rwst, twst).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(wst_res.status, 200);
+    assert!(!wst_res.body_text.contains("elena.original@westminster.edu"));
+    let wst_json: Value = serde_json::from_str(&wst_res.body_text).unwrap();
+    assert_eq!(wst_json["connected"], true);
+    assert!(wst_json["frames"].as_array().unwrap().len() >= 2);
+
+    let ws_close_api = RequestSpec {
+        id: "api-ws-close".to_string(),
+        name: "WS Close".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/ws/close"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        ..RequestSpec::default()
+    };
+    let (rwcl, twcl) = recon_core::template::resolve_request(&ws_close_api, None, None).unwrap();
+    let wcl_res = client
+        .send(recon_airlock::inspect_outbound(rwcl, twcl).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(wcl_res.status, 200);
+
+    // GraphQL introspect + query
+    let gql_intro_api = RequestSpec {
+        id: "api-gql-intro".to_string(),
+        name: "GQL Introspect".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/graphql/introspect"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({ "url": "{{base_url}}/graphql", "env": "local" }).to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rgi, tgi) = recon_core::template::resolve_request(&gql_intro_api, None, None).unwrap();
+    let gi_res = client
+        .send(recon_airlock::inspect_outbound(rgi, tgi).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(gi_res.status, 200);
+    assert!(gi_res.body_text.contains("Student"));
+
+    let gql_run_api = RequestSpec {
+        id: "api-gql-run".to_string(),
+        name: "GQL Run".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/graphql/run"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "env": "local",
+                "request": {
+                    "url": "{{base_url}}/graphql",
+                    "query": "{ students { student_id full_name email program } }",
+                    "airlock": true
+                }
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rgr, tgr) = recon_core::template::resolve_request(&gql_run_api, None, None).unwrap();
+    let gr_res = client
+        .send(recon_airlock::inspect_outbound(rgr, tgr).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(gr_res.status, 200);
+    assert!(!gr_res.body_text.contains("Elena Vance-Original"));
+    assert!(!gr_res.body_text.contains("elena.original@westminster.edu"));
+    let gr_json: Value = serde_json::from_str(&gr_res.body_text).unwrap();
+    assert_eq!(gr_json["response"]["airlocked"], true);
+
+    // gRPC .proto zero-protoc inspect
+    std::fs::write(
+        dir.path().join("greeter.proto"),
+        r#"syntax = "proto3";
+package demo;
+service Greeter {
+  rpc SayHello (HelloReq) returns (HelloReply);
+}
+message HelloReq { string name = 1; }
+message HelloReply { string message = 1; }
+"#,
+    )
+    .unwrap();
+    let grpc_intro_api = RequestSpec {
+        id: "api-grpc-inspect".to_string(),
+        name: "gRPC Inspect".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/grpc/inspect"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({ "proto_files": ["greeter.proto"], "include_dirs": [] }).to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rgrp, tgrp) = recon_core::template::resolve_request(&grpc_intro_api, None, None).unwrap();
+    let grp_res = client
+        .send(recon_airlock::inspect_outbound(rgrp, tgrp).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(grp_res.status, 200);
+    assert!(grp_res.body_text.contains("demo.Greeter"));
+    assert!(grp_res.body_text.contains("SayHello"));
+
     running.task.abort();
 }

@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use indexmap::IndexMap;
 use owo_colors::OwoColorize;
 use recon_airlock::{
-    AirlockError, MaskConfig, MaskEngine, inspect_outbound, scrub_response_for_ai,
+    AirlockError, MaskConfig, MaskEngine, SecretViolation, inspect_outbound, scrub_response_for_ai,
     scrub_text_secrets,
 };
 use recon_contracts::{
@@ -17,12 +17,18 @@ use recon_core::http_file::serialize_http_file;
 use recon_core::importers::{ImportFormat, import_path, import_str};
 use recon_core::typegen::{TypeGenLang, generate_types};
 use recon_core::{
-    EnvValue, HeaderEntry, HttpMethod, RequestSpec, Workspace, WorkspaceConfig, template,
+    AuthConfig, EnvValue, HeaderEntry, HttpMethod, KeyValue, RequestSpec, Workspace,
+    WorkspaceConfig, template,
 };
 use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
 use recon_lab::{
     FlowSummary, LabError, LoadConfig, PaginationConfig, PaginationStrategy, discover_flows,
     execute_flow, execute_paginated, load_flow, run_load_test, validate_dag,
+};
+use recon_proto::{
+    GraphQlRequest, GrpcCallRequest, ProtoError, SseRequestConfig, WsDirection, WsExchangeConfig,
+    execute_graphql, execute_ws_exchange, inspect_proto_files, introspect_graphql, invoke_grpc,
+    stream_sse,
 };
 use recon_proxy::{
     CaptureProxyConfig, ChaosConfig, MockServerConfig, ShadowConfig, WatchConfig,
@@ -116,6 +122,14 @@ enum Commands {
     Load(LoadArgs),
     /// Auto-explore paginated endpoints (Link, Cursor, Page, Offset) and emit secret-free fetchkeel TOML.
     Paginate(PaginateArgs),
+    /// Stream HTTP SSE / AI LLM tokens (OpenAI, Anthropic, Gemini) measuring TTFT & tokens/sec.
+    Sse(SseArgs),
+    /// Send and receive frames over a WebSocket connection behind Secret Firewall & PII Airlock.
+    Ws(WsArgs),
+    /// Run GraphQL __schema introspection or execute queries/mutations via PII Airlock.
+    Graphql(GraphqlArgs),
+    /// Inspect .proto schemas (zero protoc) or invoke unary/streaming native HTTP/2 gRPC endpoints.
+    Grpc(GrpcArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server for AI coding agents.
     Mcp,
     /// Print or install Recon's bundled SKILL.md for AI agents.
@@ -503,6 +517,114 @@ struct PaginateArgs {
     emit_fetchkeel: Option<PathBuf>,
 }
 
+#[derive(Args)]
+struct SseArgs {
+    /// Saved request ID/name or raw HTTP(S) URL.
+    target: String,
+    /// Environment name (defaults to workspace `default_env`).
+    #[arg(long)]
+    env: Option<String>,
+    /// Override HTTP method (`GET` or `POST`).
+    #[arg(long)]
+    method: Option<String>,
+    /// Maximum SSE events captured before closing stream cleanly.
+    #[arg(long, default_value_t = 200)]
+    max_events: usize,
+    /// Total stream timeout in milliseconds.
+    #[arg(long, default_value_t = 15_000)]
+    timeout_ms: u64,
+    /// Scrub chunks, assembled text, and headers through `maskkeel` Airlock.
+    #[arg(long)]
+    airlock: bool,
+}
+
+#[derive(Args)]
+struct WsArgs {
+    /// Saved request ID/name or raw `ws://` / `wss://` URL.
+    target: String,
+    /// Environment name (defaults to workspace `default_env`).
+    #[arg(long)]
+    env: Option<String>,
+    /// Text or JSON frames sent immediately after upgrade completes (repeatable).
+    #[arg(long = "send")]
+    send: Vec<String>,
+    /// Maximum incoming frames collected before closing cleanly.
+    #[arg(long, default_value_t = 10)]
+    max_receive: usize,
+    /// Maximum exchange timeout in milliseconds.
+    #[arg(long, default_value_t = 5_000)]
+    timeout_ms: u64,
+    /// Scrub sent & received payloads through `maskkeel` Airlock.
+    #[arg(long)]
+    airlock: bool,
+}
+
+#[derive(Args)]
+struct GraphqlArgs {
+    /// GraphQL HTTP(S) endpoint URL (`{{template}}` vars supported).
+    url: String,
+    /// Environment name (defaults to workspace `default_env`).
+    #[arg(long)]
+    env: Option<String>,
+    /// GraphQL query or mutation string.
+    #[arg(long)]
+    query: Option<String>,
+    /// Load GraphQL query document from `.graphql` file.
+    #[arg(long)]
+    query_file: Option<PathBuf>,
+    /// Optional JSON variables object string.
+    #[arg(long)]
+    variables: Option<String>,
+    /// Optional GraphQL operation name.
+    #[arg(long)]
+    operation: Option<String>,
+    /// Run `__schema` introspection and summarize queries, mutations, and types.
+    #[arg(long)]
+    introspect: bool,
+    /// Request timeout in milliseconds.
+    #[arg(long, default_value_t = 15_000)]
+    timeout_ms: u64,
+    /// Scrub GraphQL data, errors, and headers through `maskkeel` Airlock.
+    #[arg(long)]
+    airlock: bool,
+}
+
+#[derive(Args)]
+struct GrpcArgs {
+    /// Target gRPC endpoint URL (`http://...` or `https://...`, required unless `--inspect`).
+    endpoint: Option<String>,
+    /// `.proto` source file path (repeatable, compiled in pure Rust without `protoc`).
+    #[arg(long = "proto", required = true)]
+    proto: Vec<PathBuf>,
+    /// Additional `.proto` import search directory (repeatable).
+    #[arg(long = "include")]
+    include: Vec<PathBuf>,
+    /// Service name (`pkg.Service` or bare `Service`).
+    #[arg(long)]
+    service: Option<String>,
+    /// RPC method name.
+    #[arg(long)]
+    method: Option<String>,
+    /// Request message payload as JSON string.
+    #[arg(long, default_value = "{}")]
+    data: String,
+    /// Custom HTTP/2 metadata header (`Key: Value`, repeatable).
+    #[arg(long = "header")]
+    headers: Vec<String>,
+    /// Inspect `.proto` services/methods locally without making a network call.
+    #[arg(long)]
+    inspect: bool,
+    /// Environment name (defaults to workspace `default_env`).
+    #[arg(long)]
+    env: Option<String>,
+    /// RPC timeout in milliseconds.
+    #[arg(long, default_value_t = 15_000)]
+    timeout_ms: u64,
+    /// Scrub decoded protobuf response messages & trailers through `maskkeel` Airlock.
+    #[arg(long)]
+    airlock: bool,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -552,6 +674,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Paginate(args) => {
             Box::pin(cmd_paginate(&cli.workspace, &cli.salt, args, fmt)).await
         }
+        Commands::Sse(args) => Box::pin(cmd_sse(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Ws(args) => Box::pin(cmd_ws(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Graphql(args) => {
+            Box::pin(cmd_graphql(&cli.workspace, &cli.salt, args, fmt)).await
+        }
+        Commands::Grpc(args) => Box::pin(cmd_grpc(&cli.workspace, &cli.salt, args, fmt)).await,
         Commands::Mcp => {
             let ctx = recon_mcp::McpContext::open(cli.workspace, &cli.salt)?;
             Box::pin(recon_mcp::run_stdio(ctx)).await?;
@@ -2420,4 +2548,379 @@ async fn cmd_paginate(
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn emit_firewall_blocked(fmt: OutputFormat, violations: &[SecretViolation]) -> ExitCode {
+    emit_error(
+        fmt,
+        &ErrorEnvelope {
+            code: "E_FIREWALL_BLOCKED",
+            message: violations
+                .iter()
+                .map(|v| v.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+            fix_hint: "Switch environment or update secret allowed_hosts.".to_string(),
+            retryable: false,
+        },
+    );
+    ExitCode::from(1)
+}
+
+fn load_env_and_mask(
+    root: &Path,
+    salt: &str,
+    env_override: Option<String>,
+) -> Result<(Workspace, String, MaskConfig, MaskEngine)> {
+    let ws = Workspace::load(root)?;
+    let env_name = env_override.unwrap_or_else(|| ws.config.default_env.clone());
+    let mask_cfg = load_mask_config(&ws);
+    let engine = MaskEngine::new(
+        salt,
+        mask_cfg.email_domain.as_deref(),
+        mask_cfg.date_shift_days.unwrap_or(30),
+    );
+    Ok((ws, env_name, mask_cfg, engine))
+}
+
+async fn cmd_sse(root: &Path, salt: &str, args: SseArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let (ws, env_name, mask_cfg, engine) = load_env_and_mask(root, salt, args.env)?;
+    let env = ws.environment(Some(&env_name));
+    let mut req = match resolve_target_request(&ws, &args.target) {
+        Ok(r) => r,
+        Err(envelope) => {
+            emit_error(fmt, &envelope);
+            return Ok(ExitCode::from(2));
+        }
+    };
+    if let Some(m) = args.method {
+        req.method = HttpMethod::from_token(&m);
+    }
+
+    let cfg = SseRequestConfig {
+        max_events: args.max_events.max(1),
+        timeout_ms: args.timeout_ms.max(100),
+        airlock: args.airlock,
+    };
+
+    let report = match Box::pin(stream_sse(&req, env, &cfg, &engine, &mask_cfg)).await {
+        Ok(r) => r,
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            return Ok(emit_firewall_blocked(fmt, &violations));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "SSE {} -> HTTP {} (provider={}, events={}, tokens={}, ttft={:.1}ms, rate={:.1} tok/s, airlock={})",
+                report.url,
+                report.status,
+                report.provider_detected.as_deref().unwrap_or("plain"),
+                report.events_count,
+                report.tokens_count,
+                report.ttft_ms.unwrap_or(0.0),
+                report.tokens_per_sec,
+                report.airlocked
+            );
+            if !report.assembled_text.is_empty() {
+                println!("{}", report.assembled_text);
+            }
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_ws(root: &Path, salt: &str, args: WsArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let (ws, env_name, mask_cfg, engine) = load_env_and_mask(root, salt, args.env)?;
+    let env = ws.environment(Some(&env_name));
+    let req = if args.target.starts_with("ws://") || args.target.starts_with("wss://") {
+        RequestSpec {
+            id: "cli-ws".to_string(),
+            name: format!("WS {}", args.target),
+            url: args.target,
+            ..RequestSpec::default()
+        }
+    } else {
+        match resolve_target_request(&ws, &args.target) {
+            Ok(r) => r,
+            Err(envelope) => {
+                emit_error(fmt, &envelope);
+                return Ok(ExitCode::from(2));
+            }
+        }
+    };
+
+    let cfg = WsExchangeConfig {
+        messages: args.send,
+        max_receive: args.max_receive.max(1),
+        timeout_ms: args.timeout_ms.max(100),
+        airlock: args.airlock,
+    };
+
+    let report = match Box::pin(execute_ws_exchange(&req, env, &cfg, &engine, &mask_cfg)).await {
+        Ok(r) => r,
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            return Ok(emit_firewall_blocked(fmt, &violations));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "WebSocket {} (connect={:.1}ms, total={:.1}ms, frames={}, airlock={})",
+                report.url,
+                report.connected_ms,
+                report.total_ms,
+                report.frames.len(),
+                report.airlocked
+            );
+            for frame in &report.frames {
+                let arrow = match frame.direction {
+                    WsDirection::Sent => "→",
+                    WsDirection::Received => "←",
+                };
+                println!(
+                    "  {arrow} [{:.1}ms] {} {}",
+                    frame.offset_ms, frame.opcode, frame.payload
+                );
+            }
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_graphql(
+    root: &Path,
+    salt: &str,
+    args: GraphqlArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
+    let (ws, env_name, mask_cfg, engine) = load_env_and_mask(root, salt, args.env)?;
+    let env = ws.environment(Some(&env_name));
+    let wire = WireClient::new(WireClientConfig::default());
+
+    if args.introspect {
+        let schema = match Box::pin(introspect_graphql(
+            &args.url,
+            &[],
+            &AuthConfig::default(),
+            env,
+            &wire,
+        ))
+        .await
+        {
+            Ok(s) => s,
+            Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+                return Ok(emit_firewall_blocked(fmt, &violations));
+            }
+            Err(other) => return Err(other.into()),
+        };
+
+        match fmt {
+            OutputFormat::Json | OutputFormat::Agent => {
+                println!("{}", serde_json::to_string_pretty(&schema)?);
+            }
+            OutputFormat::Human | OutputFormat::Auto => {
+                println!(
+                    "GraphQL Schema {}: {} queries, {} mutations, {} types",
+                    schema.source,
+                    schema.queries.len(),
+                    schema.mutations.len(),
+                    schema.types.len()
+                );
+                for q in &schema.queries {
+                    println!("  query {} -> {}", q.name, q.return_type);
+                }
+                for m in &schema.mutations {
+                    println!("  mutation {} -> {}", m.name, m.return_type);
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let query = match (args.query, args.query_file) {
+        (Some(q), _) => q,
+        (None, Some(path)) => std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read query file {}", path.display()))?,
+        (None, None) => {
+            emit_error(
+                fmt,
+                &ErrorEnvelope {
+                    code: "E_INVALID_ARGS",
+                    message: "provide `--query`, `--query-file`, or `--introspect`".to_string(),
+                    fix_hint: "Pass `--introspect` or `--query '{ ... }'`.".to_string(),
+                    retryable: false,
+                },
+            );
+            return Ok(ExitCode::from(2));
+        }
+    };
+
+    let variables = match args.variables {
+        Some(raw) => Some(serde_json::from_str(&raw).context("invalid JSON in `--variables`")?),
+        None => None,
+    };
+
+    let gql_req = GraphQlRequest {
+        url: args.url,
+        query,
+        variables,
+        operation_name: args.operation,
+        headers: Vec::new(),
+        auth: AuthConfig::default(),
+        timeout_ms: args.timeout_ms.max(100),
+        airlock: args.airlock,
+    };
+
+    let resp = match Box::pin(execute_graphql(&gql_req, env, &wire, &engine, &mask_cfg)).await {
+        Ok(r) => r,
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            return Ok(emit_firewall_blocked(fmt, &violations));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "GraphQL HTTP {} ({:.1}ms, errors={}, airlock={})",
+                resp.status,
+                resp.total_ms,
+                resp.errors.len(),
+                resp.airlocked
+            );
+            println!("{}", serde_json::to_string_pretty(&resp.data)?);
+            if !resp.errors.is_empty() {
+                println!("Errors: {}", serde_json::to_string_pretty(&resp.errors)?);
+            }
+        }
+    }
+
+    Ok(if resp.has_errors {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+async fn cmd_grpc(root: &Path, salt: &str, args: GrpcArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let resolve_path = |p: PathBuf| -> PathBuf { if p.is_absolute() { p } else { root.join(p) } };
+    let proto_files: Vec<PathBuf> = args.proto.into_iter().map(resolve_path).collect();
+    let include_dirs: Vec<PathBuf> = args.include.into_iter().map(resolve_path).collect();
+
+    if args.inspect {
+        let schema = inspect_proto_files(&proto_files, &include_dirs)?;
+        match fmt {
+            OutputFormat::Json | OutputFormat::Agent => {
+                println!("{}", serde_json::to_string_pretty(&schema)?);
+            }
+            OutputFormat::Human | OutputFormat::Auto => {
+                println!(
+                    "Protobuf Schema (zero-protoc): {} services, {} methods",
+                    schema.services.len(),
+                    schema.methods.len()
+                );
+                for m in &schema.methods {
+                    let mode = if m.server_streaming {
+                        "stream"
+                    } else {
+                        "unary"
+                    };
+                    println!(
+                        "  {} [{}] ({}) -> ({})",
+                        m.full_path, mode, m.input_type, m.output_type
+                    );
+                }
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let (Some(endpoint), Some(service), Some(method)) = (args.endpoint, args.service, args.method)
+    else {
+        emit_error(
+            fmt,
+            &ErrorEnvelope {
+                code: "E_INVALID_ARGS",
+                message: "provide `<ENDPOINT>`, `--service`, and `--method`, or use `--inspect`"
+                    .to_string(),
+                fix_hint: "Run `recon grpc --inspect --proto api.proto` to inspect services first."
+                    .to_string(),
+                retryable: false,
+            },
+        );
+        return Ok(ExitCode::from(2));
+    };
+
+    let request_json: serde_json::Value =
+        serde_json::from_str(&args.data).context("invalid JSON in `--data`")?;
+    let mut metadata = Vec::with_capacity(args.headers.len());
+    for h in args.headers {
+        let Some((k, v)) = h.split_once(':') else {
+            anyhow::bail!("invalid `--header` format `{h}`; expected `Key: Value`");
+        };
+        metadata.push(KeyValue::new(k.trim(), v.trim()));
+    }
+
+    let (ws, env_name, mask_cfg, engine) = load_env_and_mask(root, salt, args.env)?;
+    let env = ws.environment(Some(&env_name));
+    let call = GrpcCallRequest {
+        endpoint,
+        proto_files,
+        include_dirs,
+        service,
+        method,
+        request_json,
+        metadata,
+        auth: AuthConfig::default(),
+        timeout_ms: args.timeout_ms.max(100),
+        airlock: args.airlock,
+    };
+
+    let resp = match Box::pin(invoke_grpc(&call, env, &engine, &mask_cfg)).await {
+        Ok(r) => r,
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            return Ok(emit_firewall_blocked(fmt, &violations));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "gRPC {} -> {} ({}) in {:.1}ms (messages={}, airlock={})",
+                resp.full_path,
+                resp.grpc_status,
+                resp.grpc_status_name,
+                resp.total_ms,
+                resp.messages.len(),
+                resp.airlocked
+            );
+            println!("{}", serde_json::to_string_pretty(&resp.messages)?);
+        }
+    }
+
+    Ok(if resp.grpc_status == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
 }

@@ -7,6 +7,13 @@ import type {
   ContractCheckReport,
   FlowRunReport,
   FlowSummary,
+  GraphQlRequest,
+  GraphQlResponse,
+  GraphQlSchemaSummary,
+  GrpcCallRequest,
+  GrpcCallResponse,
+  GrpcSchemaSummary,
+  KeyValue,
   LoadConfig,
   LoadReport,
   MockPack,
@@ -21,10 +28,14 @@ import type {
   SemanticDiff,
   SendResult,
   ShadowStatusResponse,
+  SseRequestConfig,
+  SseStreamReport,
   SyncSummary,
   ThreeWayDriftReport,
   TwinApiResponse,
   WorkspaceSnapshot,
+  WsFrame,
+  WsStatusResponse,
 } from '../types';
 
 export class FirewallBlockedError extends Error {
@@ -273,6 +284,56 @@ export const reconApi = {
     apiFetch<{ stopped: boolean; active: boolean }>('/api/v1/shadow/stop', {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  streamSse: (request: RequestSpec, env: string, config: SseRequestConfig) =>
+    apiFetch<{ report: SseStreamReport }>('/api/v1/sse/stream', {
+      method: 'POST',
+      body: JSON.stringify({ request, env, config }),
+    }),
+
+  wsConnect: (url: string, env: string, airlock: boolean, headers: KeyValue[] = []) =>
+    apiFetch<WsStatusResponse>('/api/v1/ws/connect', {
+      method: 'POST',
+      body: JSON.stringify({ url, env, airlock, headers }),
+    }),
+
+  wsSend: (message: string) =>
+    apiFetch<{ sent: boolean; connected: boolean; frames: WsFrame[] }>('/api/v1/ws/send', {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
+
+  wsClose: () =>
+    apiFetch<{ closed: boolean; connected: boolean }>('/api/v1/ws/close', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  wsStatus: () => apiFetch<WsStatusResponse>('/api/v1/ws/status'),
+
+  graphqlRun: (request: GraphQlRequest, env: string) =>
+    apiFetch<{ response: GraphQlResponse }>('/api/v1/graphql/run', {
+      method: 'POST',
+      body: JSON.stringify({ request, env }),
+    }),
+
+  graphqlIntrospect: (url: string, env: string) =>
+    apiFetch<{ schema: GraphQlSchemaSummary }>('/api/v1/graphql/introspect', {
+      method: 'POST',
+      body: JSON.stringify({ url, env }),
+    }),
+
+  grpcInspect: (proto_files: string[], include_dirs: string[] = []) =>
+    apiFetch<{ schema: GrpcSchemaSummary }>('/api/v1/grpc/inspect', {
+      method: 'POST',
+      body: JSON.stringify({ proto_files, include_dirs }),
+    }),
+
+  grpcCall: (call: GrpcCallRequest, env: string) =>
+    apiFetch<{ response: GrpcCallResponse }>('/api/v1/grpc/call', {
+      method: 'POST',
+      body: JSON.stringify({ call, env }),
     }),
 };
 

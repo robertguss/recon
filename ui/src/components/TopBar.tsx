@@ -1,4 +1,4 @@
-import { Eye, EyeOff, GitMerge, Import, Moon, Radio, Search, ShieldCheck, Sun } from 'lucide-react';
+import { Activity, Eye, EyeOff, GitMerge, Import, Moon, Radio, Search, ShieldCheck, Sun } from 'lucide-react';
 
 interface TopBarProps {
   workspaceName: string;
@@ -14,6 +14,7 @@ interface TopBarProps {
   onOpenImport: () => void;
   onOpenFlows: () => void;
   onOpenStudio: () => void;
+  onOpenProtocols: () => void;
   studioActive: boolean;
 }
 
@@ -31,6 +32,7 @@ export function TopBar({
   onOpenImport,
   onOpenFlows,
   onOpenStudio,
+  onOpenProtocols,
   studioActive,
 }: TopBarProps) {
   return (
@@ -138,6 +140,21 @@ export function TopBar({
               style={{ background: 'var(--success)' }}
             />
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenProtocols}
+          className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+          style={{
+            background: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-secondary)',
+          }}
+          title="Protocols Studio: SSE / AI Stream, WebSocket, GraphQL, Zero-protoc gRPC"
+        >
+          <Activity className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Protocols</span>
         </button>
 
         <button

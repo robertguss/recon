@@ -6,6 +6,7 @@ import { FirewallAlertModal } from './components/FirewallAlertModal';
 import { FlowRunnerModal } from './components/FlowRunnerModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { ImportModal } from './components/ImportModal';
+import { ProtocolsModal, type ProtocolTab } from './components/ProtocolsModal';
 import { ProxyControlModal } from './components/ProxyControlModal';
 import { RequestComposer } from './components/RequestComposer';
 import { ResponseInspector, type ResponseTab } from './components/ResponseInspector';
@@ -72,6 +73,8 @@ export function App() {
   const [capsuleOpen, setCapsuleOpen] = useState(false);
   const [flowOpen, setFlowOpen] = useState(false);
   const [proxyOpen, setProxyOpen] = useState(false);
+  const [protocolsOpen, setProtocolsOpen] = useState(false);
+  const [protocolTab, setProtocolTab] = useState<ProtocolTab>('sse');
   const [mockActive, setMockActive] = useState(false);
   const [shadowActive, setShadowActive] = useState(false);
   const [firewallViolations, setFirewallViolations] = useState<SecretViolation[] | null>(null);
@@ -378,6 +381,38 @@ export function App() {
     { id: 'load-lab', label: 'Run Micro-Load Benchmark (HdrHistogram)', run: () => setRespTab('load') },
     { id: 'paginate-exp', label: 'Explore Pagination & Export fetchkeel', run: () => setRespTab('paginate') },
     { id: 'proxy-studio', label: 'Open Freeze-to-Mock & Shadow Studio', run: () => setProxyOpen(true) },
+    {
+      id: 'proto-sse',
+      label: 'Open SSE / AI Stream Inspector',
+      run: () => {
+        setProtocolTab('sse');
+        setProtocolsOpen(true);
+      },
+    },
+    {
+      id: 'proto-ws',
+      label: 'Open WebSocket Console',
+      run: () => {
+        setProtocolTab('ws');
+        setProtocolsOpen(true);
+      },
+    },
+    {
+      id: 'proto-graphql',
+      label: 'Open GraphQL Studio & Schema Explorer',
+      run: () => {
+        setProtocolTab('graphql');
+        setProtocolsOpen(true);
+      },
+    },
+    {
+      id: 'proto-grpc',
+      label: 'Open Zero-protoc gRPC Client',
+      run: () => {
+        setProtocolTab('grpc');
+        setProtocolsOpen(true);
+      },
+    },
     { id: 'blur', label: 'Toggle Screen-Share PII Demo Mask', hint: 'P', run: () => setDemoBlur((v) => !v) },
     { id: 'diff', label: 'Open Semantic Diff View', hint: 'D', run: () => setRespTab('diff') },
     { id: 'airlock', label: 'Inspect AI Airlock & Zero-PII Receipt', run: () => setRespTab('airlock') },
@@ -414,6 +449,7 @@ export function App() {
         onOpenImport={() => setImportOpen(true)}
         onOpenFlows={() => setFlowOpen(true)}
         onOpenStudio={() => setProxyOpen(true)}
+        onOpenProtocols={() => setProtocolsOpen(true)}
         studioActive={mockActive || shadowActive}
       />
 
@@ -531,6 +567,14 @@ export function App() {
           setShadowActive(s);
         }}
         onClose={() => setProxyOpen(false)}
+      />
+      <ProtocolsModal
+        open={protocolsOpen}
+        initialTab={protocolTab}
+        activeEnv={activeEnv}
+        sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
+        onFirewallBlocked={setFirewallViolations}
+        onClose={() => setProtocolsOpen(false)}
       />
       <FirewallAlertModal
         violations={firewallViolations}

@@ -298,7 +298,7 @@ export function ResponseInspector({
 
       {/* Response Tabs */}
       <div
-        className="flex items-center gap-1 border-b px-3 pt-1.5 text-[12px]"
+        className="flex items-center gap-0.5 border-b px-2.5 pt-1.5 text-[11.5px] overflow-x-auto whitespace-nowrap shrink-0"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         {(
@@ -325,7 +325,7 @@ export function ResponseInspector({
               key={id}
               type="button"
               onClick={() => onTabChange(id)}
-              className="border-b-2 px-2.5 pb-1.5 transition-colors cursor-pointer inline-flex items-center gap-1"
+              className="border-b-2 px-2 pb-1.5 transition-colors cursor-pointer inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
               style={{
                 borderColor: active ? 'var(--accent)' : 'transparent',
                 color: active ? 'var(--text-primary)' : 'var(--text-secondary)',

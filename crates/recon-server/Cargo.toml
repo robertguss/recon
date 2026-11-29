@@ -21,6 +21,7 @@ recon-contracts.workspace = true
 recon-core.workspace = true
 recon-flight.workspace = true
 recon-lab.workspace = true
+recon-proto.workspace = true
 recon-proxy.workspace = true
 recon-scan.workspace = true
 recon-wire.workspace = true

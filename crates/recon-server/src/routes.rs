@@ -2,6 +2,7 @@ use crate::error::ApiError;
 use crate::ws::LiveEvent;
 use crate::{ServerState, UiAssets};
 use axum::Json;
+use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -23,11 +24,15 @@ use recon_core::importers::{ImportFormat, import_str};
 use recon_core::jsonpath::query_jsonpath;
 use recon_core::jwt::find_and_decode_jwts;
 use recon_core::typegen::{TypeGenLang, generate_types};
-use recon_core::{EnvValue, HeaderEntry, RequestSpec, Workspace, template};
+use recon_core::{EnvValue, HeaderEntry, KeyValue, RequestSpec, Workspace, template};
 use recon_flight::{ActorKind, FlightQuery, NewRunRecord, RunRecord, RunSummary};
 use recon_lab::{
     FlowSummary, LoadConfig, PaginationConfig, discover_flows, execute_flow, execute_paginated,
     load_flow, run_load_test, validate_dag,
+};
+use recon_proto::{
+    GraphQlRequest, GrpcCallRequest, ProtoError, SseRequestConfig, connect_ws_session,
+    execute_graphql, inspect_proto_files, introspect_graphql, invoke_grpc, stream_sse,
 };
 use recon_proxy::{
     ChaosConfig, MockServerConfig, ShadowConfig, build_mock_pack_from_flight, start_mock_server,
@@ -53,6 +58,22 @@ fn check_token(headers: &HeaderMap, state: &ServerState) -> std::result::Result<
     } else {
         Err(ApiError::Unauthorized)
     }
+}
+
+fn load_workspace(state: &ServerState) -> std::result::Result<Workspace, ApiError> {
+    let mut ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let active_prefix = format!("http://{}/_sandbox/", state.listen_addr());
+    for env in ws.environments.values_mut() {
+        for var in env.variables.values_mut() {
+            if let EnvValue::Plain(url) = var
+                && let Some(rest) = url.strip_prefix("http://127.0.0.1:8787/_sandbox/")
+            {
+                *url = format!("{active_prefix}{rest}");
+            }
+        }
+    }
+    Ok(ws)
 }
 
 /// Serves embedded `ui/dist` static files, injecting `<meta name="recon-token">` into `index.html`.
@@ -101,8 +122,7 @@ fn render_asset(path: &str, bytes: &[u8], token: &str) -> Response {
 }
 
 pub async fn get_workspace(State(state): State<ServerState>) -> ApiResult<Value> {
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let runs = state
         .flight
         .list_runs(FlightQuery {
@@ -176,8 +196,7 @@ pub async fn save_request(
     Json(payload): Json<SaveRequestBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let mut req = payload.request;
     let rel_file = req.source_file.clone().unwrap_or_else(|| {
         let dir = &ws.config.collections_dir;
@@ -231,8 +250,7 @@ pub async fn delete_request(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let Some(target) = ws.requests.iter().find(|r| r.id == id).cloned() else {
         return Err(ApiError::NotFound(format!("request `{id}` not found")));
     };
@@ -268,8 +286,7 @@ pub async fn save_environment(
     Json(payload): Json<SaveEnvironmentBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let safe_name: String = payload
         .name
         .chars()
@@ -304,8 +321,7 @@ pub async fn send_request(
     Json(payload): Json<SendPayload>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let env_name = payload
         .env
         .clone()
@@ -445,8 +461,7 @@ pub async fn twin_run(
     Json(payload): Json<TwinPayload>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let ea = ws
         .environment(Some(&payload.env_a))
         .ok_or_else(|| ApiError::BadRequest(format!("unknown environment `{}`", payload.env_a)))?;
@@ -625,8 +640,7 @@ pub async fn diff_runs(
     Json(body): Json<DiffBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let left = state
         .flight
         .get_run(&body.left_run_id)
@@ -731,8 +745,7 @@ pub async fn import_collection(
         import_str(&body.payload, fmt, None).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     if body.save {
-        let ws = Workspace::load(&state.workspace_root)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let ws = load_workspace(&state)?;
         if !bundle.requests.is_empty() {
             let file_name = format!("{}-import.http", bundle.detected_format);
             let rel = format!("{}/{file_name}", ws.config.collections_dir);
@@ -804,8 +817,7 @@ pub async fn codegen_handler(
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
     let lang = CodeGenLang::parse(&body.lang).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let env = ws.environment(body.env.as_deref());
     let (resolved, taints) = template::resolve_request(&body.request, env, None)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
@@ -896,8 +908,7 @@ pub async fn scan_codebase_handler(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let sync = if payload.sync {
-        let ws = Workspace::load(&state.workspace_root)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let ws = load_workspace(&state)?;
         Some(
             sync_scan_to_workspace(&ws, &report, true)
                 .map_err(|e| ApiError::Internal(e.to_string()))?,
@@ -921,8 +932,7 @@ pub async fn list_code_routes_handler(State(state): State<ServerState>) -> ApiRe
 
 pub async fn get_drift_report_handler(State(state): State<ServerState>) -> ApiResult<Value> {
     let scan = get_or_scan_repo(&state).await?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let runs = load_recent_full_runs(&state, 40).await?;
     let report = compute_three_way_drift(Some(&scan), &ws, &runs);
     Ok(Json(json!({ "drift": report })))
@@ -1039,8 +1049,7 @@ pub async fn export_capsule_handler(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("run `{}` not found", payload.run_id)))?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
 
     let cached_scan = read_cached_scan(&state);
     let handler_loc = ws
@@ -1111,8 +1120,7 @@ pub async fn reproduce_capsule_handler(
     Json(payload): Json<ReproduceCapsuleBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let replay = replay_capsule(
         &state.wire,
         &payload.capsule,
@@ -1159,8 +1167,7 @@ pub async fn run_flow_handler(
     Json(payload): Json<RunFlowBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
 
     let candidate = PathBuf::from(&payload.flow_path);
@@ -1219,8 +1226,7 @@ pub async fn run_load_handler(
     Json(payload): Json<RunLoadBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
@@ -1255,8 +1261,7 @@ pub async fn run_paginate_handler(
     Json(payload): Json<RunPaginateBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
@@ -1317,8 +1322,7 @@ pub async fn mock_start_handler(
     Json(payload): Json<MockStartBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
 
     {
         let prev = state.mock_handle.lock().await.take();
@@ -1388,8 +1392,7 @@ pub async fn mock_export_handler(
     Json(payload): Json<MockExportBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
     let pack = build_mock_pack_from_flight(
         &state.flight,
         &ws.config.name,
@@ -1438,8 +1441,7 @@ pub async fn shadow_start_handler(
     Json(payload): Json<ShadowStartBody>,
 ) -> ApiResult<Value> {
     check_token(&headers, &state)?;
-    let ws =
-        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let ws = load_workspace(&state)?;
 
     {
         let prev = state.shadow_handle.lock().await.take();
@@ -1547,6 +1549,429 @@ pub async fn sandbox_students_paged(
     }
 
     (StatusCode::OK, hdrs, Json(body)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SseStreamBody {
+    pub request: RequestSpec,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub config: SseRequestConfig,
+}
+
+pub async fn sse_stream_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<SseStreamBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    match Box::pin(stream_sse(
+        &payload.request,
+        env,
+        &payload.config,
+        &state.mask_engine,
+        &state.mask_config,
+    ))
+    .await
+    {
+        Ok(report) => Ok(Json(json!({ "report": report }))),
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            Err(ApiError::FirewallBlocked(violations))
+        }
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WsConnectBody {
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<KeyValue>,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub airlock: bool,
+}
+
+pub async fn ws_connect_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<WsConnectBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    {
+        let prev = state.ws_session.lock().await.take();
+        if let Some(old) = prev {
+            old.close();
+        }
+    }
+
+    let req_spec = RequestSpec {
+        id: "ui-ws".to_string(),
+        name: "UI WebSocket".to_string(),
+        url: payload.url,
+        headers: payload.headers,
+        ..RequestSpec::default()
+    };
+
+    let session = match Box::pin(connect_ws_session(
+        &req_spec,
+        env,
+        payload.airlock,
+        state.mask_engine.clone(),
+        state.mask_config.clone(),
+    ))
+    .await
+    {
+        Ok(s) => s,
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            return Err(ApiError::FirewallBlocked(violations));
+        }
+        Err(other) => return Err(ApiError::BadRequest(other.to_string())),
+    };
+
+    let url = session.url().to_string();
+    let frames = session.frames();
+    *state.ws_session.lock().await = Some(session);
+
+    Ok(Json(json!({
+        "connected": true,
+        "url": url,
+        "airlocked": payload.airlock,
+        "frames": frames,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct WsSendBody {
+    pub message: String,
+}
+
+pub async fn ws_send_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<WsSendBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let guard = state.ws_session.lock().await;
+    let Some(ref session) = *guard else {
+        return Err(ApiError::BadRequest(
+            "no active WebSocket connection".to_string(),
+        ));
+    };
+    session
+        .send_text(payload.message)
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    Ok(Json(json!({
+        "sent": true,
+        "connected": session.is_connected(),
+        "frames": session.frames(),
+    })))
+}
+
+pub async fn ws_close_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let prev = state.ws_session.lock().await.take();
+    let closed = prev.is_some();
+    if let Some(s) = prev {
+        s.close();
+    }
+    Ok(Json(json!({ "closed": closed, "connected": false })))
+}
+
+pub async fn ws_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let guard = state.ws_session.lock().await;
+    match guard.as_ref() {
+        Some(s) => Ok(Json(json!({
+            "connected": s.is_connected(),
+            "url": s.url(),
+            "airlocked": s.airlocked(),
+            "frames": s.frames(),
+        }))),
+        None => Ok(Json(json!({
+            "connected": false,
+            "url": Value::Null,
+            "airlocked": false,
+            "frames": [],
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GraphQlRunBody {
+    pub request: GraphQlRequest,
+    #[serde(default)]
+    pub env: Option<String>,
+}
+
+pub async fn graphql_run_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<GraphQlRunBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    match Box::pin(execute_graphql(
+        &payload.request,
+        env,
+        &state.wire,
+        &state.mask_engine,
+        &state.mask_config,
+    ))
+    .await
+    {
+        Ok(response) => Ok(Json(json!({ "response": response }))),
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            Err(ApiError::FirewallBlocked(violations))
+        }
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GraphQlIntrospectBody {
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<KeyValue>,
+    #[serde(default)]
+    pub auth: recon_core::AuthConfig,
+    #[serde(default)]
+    pub env: Option<String>,
+}
+
+pub async fn graphql_introspect_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<GraphQlIntrospectBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    match Box::pin(introspect_graphql(
+        &payload.url,
+        &payload.headers,
+        &payload.auth,
+        env,
+        &state.wire,
+    ))
+    .await
+    {
+        Ok(schema) => Ok(Json(json!({ "schema": schema }))),
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            Err(ApiError::FirewallBlocked(violations))
+        }
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GrpcInspectBody {
+    pub proto_files: Vec<String>,
+    #[serde(default)]
+    pub include_dirs: Vec<String>,
+}
+
+pub async fn grpc_inspect_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<GrpcInspectBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let proto_files: Vec<PathBuf> = payload
+        .proto_files
+        .into_iter()
+        .map(|p| resolve_proto_path(&state.workspace_root, &p))
+        .collect();
+    let include_dirs: Vec<PathBuf> = payload
+        .include_dirs
+        .into_iter()
+        .map(|p| resolve_proto_path(&state.workspace_root, &p))
+        .collect();
+    let schema = inspect_proto_files(&proto_files, &include_dirs)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    Ok(Json(json!({ "schema": schema })))
+}
+
+#[derive(Deserialize)]
+pub struct GrpcCallBody {
+    pub call: GrpcCallRequest,
+    #[serde(default)]
+    pub env: Option<String>,
+}
+
+pub async fn grpc_call_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(mut payload): Json<GrpcCallBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    payload.call.proto_files = payload
+        .call
+        .proto_files
+        .into_iter()
+        .map(|p| resolve_proto_path(&state.workspace_root, &p.to_string_lossy()))
+        .collect();
+    payload.call.include_dirs = payload
+        .call
+        .include_dirs
+        .into_iter()
+        .map(|p| resolve_proto_path(&state.workspace_root, &p.to_string_lossy()))
+        .collect();
+
+    match Box::pin(invoke_grpc(
+        &payload.call,
+        env,
+        &state.mask_engine,
+        &state.mask_config,
+    ))
+    .await
+    {
+        Ok(response) => Ok(Json(json!({ "response": response }))),
+        Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            Err(ApiError::FirewallBlocked(violations))
+        }
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+fn resolve_proto_path(ws_root: &std::path::Path, raw: &str) -> PathBuf {
+    let candidate = PathBuf::from(raw.trim());
+    if candidate.is_absolute() {
+        candidate
+    } else {
+        ws_root.join(candidate)
+    }
+}
+
+/// Built-in offline AI/LLM SSE stream sandbox endpoint emitting OpenAI chat chunks + `[DONE]`.
+pub async fn sandbox_ai_stream(AxumPath(env_name): AxumPath<String>) -> Response {
+    let chunks = [
+        json!({"id":"chatcmpl_demo","choices":[{"index":0,"delta":{"content":"Recon "}}]}).to_string(),
+        json!({"id":"chatcmpl_demo","choices":[{"index":0,"delta":{"content":"live "}}]}).to_string(),
+        json!({"id":"chatcmpl_demo","choices":[{"index":0,"delta":{"content":"stream ("}}]}).to_string(),
+        json!({"id":"chatcmpl_demo","choices":[{"index":0,"delta":{"content":env_name}}]}).to_string(),
+        json!({"id":"chatcmpl_demo","choices":[{"index":0,"delta":{"content":"): elena@westminster.edu"}}]}).to_string(),
+        json!({"id":"chatcmpl_demo","choices":[{"index":0,"delta":{"content":" verified."}}]}).to_string(),
+    ];
+    let mut body = String::new();
+    for c in chunks {
+        body.push_str("data: ");
+        body.push_str(&c);
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    (StatusCode::OK, hdrs, body).into_response()
+}
+
+/// Built-in offline GraphQL sandbox supporting `__schema` introspection and `students` query.
+pub async fn sandbox_graphql(
+    AxumPath(env_name): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let q = body["query"].as_str().unwrap_or("");
+    if q.contains("__schema") {
+        return Json(json!({
+            "data": {
+                "__schema": {
+                    "queryType": { "name": "Query" },
+                    "mutationType": null,
+                    "subscriptionType": null,
+                    "types": [
+                        {
+                            "kind": "OBJECT",
+                            "name": "Query",
+                            "fields": [
+                                {
+                                    "name": "students",
+                                    "description": "List enrolled students",
+                                    "args": [{ "name": "program", "type": { "kind": "SCALAR", "name": "String" } }],
+                                    "type": { "kind": "LIST", "ofType": { "kind": "OBJECT", "name": "Student" } }
+                                }
+                            ]
+                        },
+                        {
+                            "kind": "OBJECT",
+                            "name": "Student",
+                            "fields": [
+                                { "name": "student_id" },
+                                { "name": "full_name" },
+                                { "name": "email" },
+                                { "name": "program" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }));
+    }
+
+    Json(json!({
+        "data": {
+            "environment": env_name,
+            "students": [
+                { "student_id": "001001", "full_name": "Elena Vance-Original", "email": "elena.original@westminster.edu", "program": "MDiv" },
+                { "student_id": "001042", "full_name": "Marcus Realman", "email": "marcus.real@westminster.edu", "program": "MA" }
+            ]
+        }
+    }))
+}
+
+/// Built-in offline WebSocket echo server (`/ _sandbox/ws/echo`).
+pub async fn sandbox_ws_echo(ws: WebSocketUpgrade) -> impl IntoResponse {
+    ws.on_upgrade(|mut socket| async move {
+        let _ = socket
+            .send(AxumWsMsg::Text(
+                json!({ "connected": true, "banner": "Recon WS Sandbox Echo Ready" })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        while let Some(Ok(msg)) = socket.recv().await {
+            match msg {
+                AxumWsMsg::Text(txt) => {
+                    let reply = json!({
+                        "echo": txt.as_str(),
+                        "contact": "elena@westminster.edu",
+                        "ts": chrono::Utc::now().to_rfc3339()
+                    })
+                    .to_string();
+                    if socket.send(AxumWsMsg::Text(reply.into())).await.is_err() {
+                        break;
+                    }
+                }
+                AxumWsMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+    })
 }
 
 fn resolve_scan_root(workspace_root: &std::path::Path, rel_or_abs: Option<&str>) -> PathBuf {

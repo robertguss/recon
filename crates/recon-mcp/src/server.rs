@@ -14,6 +14,11 @@ use recon_lab::{
     LoadConfig, PaginationConfig, PaginationStrategy, StepPolicyHook, discover_flows, execute_flow,
     execute_paginated, load_flow, run_load_test,
 };
+use recon_proto::{
+    GraphQlRequest, GrpcCallRequest, SseRequestConfig, WsExchangeConfig, execute_graphql,
+    execute_ws_exchange, inspect_proto_files, introspect_graphql, invoke_grpc, query_is_mutation,
+    stream_sse,
+};
 use recon_proxy::build_mock_pack_from_flight;
 use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
 use recon_wire::{WireClient, WireClientConfig};
@@ -918,6 +923,300 @@ async fn call_tool(
             .map_err(|e| e.to_string())?;
             Ok(json!({ "pack": pack }))
         }
+        "recon_sse_stream" => {
+            const MAX_SSE_EVENTS: usize = 200;
+
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let env = ws.environment(Some(&env_name));
+
+            let req_spec = resolve_mcp_target_request(&ws, &args)?;
+            let (resolved, _) =
+                template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
+            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+                &ws.config.agent_policy,
+                &resolved.method,
+                &env_name,
+                &resolved.url,
+            ) {
+                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+            }
+
+            let max_events = (args
+                .get("max_events")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100) as usize)
+                .clamp(1, MAX_SSE_EVENTS);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15_000)
+                .clamp(500, 60_000);
+
+            let report = Box::pin(stream_sse(
+                &req_spec,
+                env,
+                &SseRequestConfig {
+                    max_events,
+                    timeout_ms,
+                    airlock: true,
+                },
+                &ctx.mask_engine,
+                &ctx.mask_config,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+
+            Ok(json!({ "report": report }))
+        }
+        "recon_ws_exchange" => {
+            const MAX_WS_RECEIVE: usize = 50;
+
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let env = ws.environment(Some(&env_name));
+
+            let req_spec = resolve_mcp_target_request(&ws, &args)?;
+            let messages: Vec<String> = args
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let policy_method = if messages.is_empty() {
+                HttpMethod::Get
+            } else {
+                HttpMethod::Post
+            };
+            let (resolved, _) =
+                template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
+            let check_url = resolved
+                .url
+                .replacen("wss://", "https://", 1)
+                .replacen("ws://", "http://", 1);
+            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+                &ws.config.agent_policy,
+                &policy_method,
+                &env_name,
+                &check_url,
+            ) {
+                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+            }
+
+            let max_receive = (args
+                .get("max_receive")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10) as usize)
+                .clamp(1, MAX_WS_RECEIVE);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5_000)
+                .clamp(500, 30_000);
+
+            let report = Box::pin(execute_ws_exchange(
+                &req_spec,
+                env,
+                &WsExchangeConfig {
+                    messages,
+                    max_receive,
+                    timeout_ms,
+                    airlock: true,
+                },
+                &ctx.mask_engine,
+                &ctx.mask_config,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+
+            Ok(json!({ "report": report }))
+        }
+        "recon_graphql" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let env = ws.environment(Some(&env_name));
+            let url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required parameter `url`".to_string())?;
+            let introspect = args
+                .get("introspect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let check_req = RequestSpec {
+                url: url.to_string(),
+                method: if !introspect && query_is_mutation(&query) {
+                    HttpMethod::Post
+                } else {
+                    HttpMethod::Get
+                },
+                ..RequestSpec::default()
+            };
+            let (resolved, _) =
+                template::resolve_request(&check_req, env, None).map_err(|e| e.to_string())?;
+            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+                &ws.config.agent_policy,
+                &check_req.method,
+                &env_name,
+                &resolved.url,
+            ) {
+                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+            }
+
+            if introspect {
+                let schema = Box::pin(introspect_graphql(
+                    url,
+                    &[],
+                    &Default::default(),
+                    env,
+                    &ctx.wire,
+                ))
+                .await
+                .map_err(|e| e.to_string())?;
+                return Ok(json!({ "schema": schema }));
+            }
+
+            if query.trim().is_empty() {
+                return Err("provide `query` or set `introspect: true`".to_string());
+            }
+
+            let resp = Box::pin(execute_graphql(
+                &GraphQlRequest {
+                    url: url.to_string(),
+                    query,
+                    variables: args.get("variables").cloned(),
+                    operation_name: args
+                        .get("operation_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
+                    headers: Vec::new(),
+                    auth: Default::default(),
+                    timeout_ms: 15_000,
+                    airlock: true,
+                },
+                env,
+                &ctx.wire,
+                &ctx.mask_engine,
+                &ctx.mask_config,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+
+            Ok(json!({ "response": resp }))
+        }
+        "recon_grpc_call" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let env = ws.environment(Some(&env_name));
+
+            let proto_files: Vec<PathBuf> = args
+                .get("proto_files")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing required parameter `proto_files` array".to_string())?
+                .iter()
+                .filter_map(|p| p.as_str())
+                .map(|raw| {
+                    let candidate = PathBuf::from(raw);
+                    if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        ctx.workspace_root.join(candidate)
+                    }
+                })
+                .collect();
+
+            let inspect_only = args
+                .get("inspect_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if inspect_only {
+                let schema = inspect_proto_files(&proto_files, &[]).map_err(|e| e.to_string())?;
+                return Ok(json!({ "schema": schema }));
+            }
+
+            let endpoint = args
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required parameter `endpoint`".to_string())?
+                .to_string();
+            let service = args
+                .get("service")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required parameter `service`".to_string())?
+                .to_string();
+            let method = args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required parameter `method`".to_string())?
+                .to_string();
+
+            let check_req = RequestSpec {
+                method: HttpMethod::Post,
+                url: endpoint.clone(),
+                ..RequestSpec::default()
+            };
+            let (resolved, _) =
+                template::resolve_request(&check_req, env, None).map_err(|e| e.to_string())?;
+            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+                &ws.config.agent_policy,
+                &HttpMethod::Post,
+                &env_name,
+                &resolved.url,
+            ) {
+                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+            }
+
+            let resp = Box::pin(invoke_grpc(
+                &GrpcCallRequest {
+                    endpoint,
+                    proto_files,
+                    include_dirs: Vec::new(),
+                    service,
+                    method,
+                    request_json: args
+                        .get("request_json")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    metadata: Vec::new(),
+                    auth: Default::default(),
+                    timeout_ms: 15_000,
+                    airlock: true,
+                },
+                env,
+                &ctx.mask_engine,
+                &ctx.mask_config,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+
+            Ok(json!({ "response": resp }))
+        }
         _ => Err(format!("Unknown tool `{name}`")),
     }
 }
@@ -1171,6 +1470,69 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        },
+        {
+            "name": "recon_sse_stream",
+            "description": "Consume an HTTP SSE / AI LLM token stream (OpenAI, Anthropic, Gemini) behind the PII Airlock, measuring TTFT and tokens/sec (capped at 200 events).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": { "type": "string" },
+                    "url": { "type": "string" },
+                    "method": { "type": "string" },
+                    "env": { "type": "string" },
+                    "max_events": { "type": "integer", "default": 100 },
+                    "timeout_ms": { "type": "integer", "default": 15000 }
+                }
+            }
+        },
+        {
+            "name": "recon_ws_exchange",
+            "description": "Send/receive messages over a WebSocket connection behind Agent Policy & PII Airlock (capped at 50 received frames).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "request": { "type": "string" },
+                    "env": { "type": "string" },
+                    "messages": { "type": "array", "items": { "type": "string" } },
+                    "max_receive": { "type": "integer", "default": 10 },
+                    "timeout_ms": { "type": "integer", "default": 5000 }
+                }
+            }
+        },
+        {
+            "name": "recon_graphql",
+            "description": "Execute GraphQL queries/mutations or run __schema introspection safely through Agent Policy Guardrails and PII Airlock.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "query": { "type": "string" },
+                    "variables": { "type": "object" },
+                    "operation_name": { "type": "string" },
+                    "introspect": { "type": "boolean", "default": false },
+                    "env": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "recon_grpc_call",
+            "description": "Inspect .proto schemas (inspect_only=true) or invoke unary/server-streaming gRPC endpoints natively over HTTP/2 behind Agent Policy & PII Airlock.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["proto_files"],
+                "properties": {
+                    "endpoint": { "type": "string" },
+                    "proto_files": { "type": "array", "items": { "type": "string" } },
+                    "service": { "type": "string" },
+                    "method": { "type": "string" },
+                    "request_json": { "type": "object" },
+                    "inspect_only": { "type": "boolean", "default": false },
+                    "env": { "type": "string" }
+                }
             }
         }
     ])

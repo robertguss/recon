@@ -589,3 +589,147 @@ export interface ShadowStatusResponse {
   stats?: ShadowStats | null;
   findings: ShadowFinding[];
 }
+
+export interface SseRequestConfig {
+  max_events: number;
+  timeout_ms: number;
+  airlock: boolean;
+}
+
+export interface SseEvent {
+  index: number;
+  offset_ms: number;
+  event_type: string;
+  id?: string | null;
+  data: string;
+  token_delta?: string | null;
+  provider_hint?: string | null;
+}
+
+export interface SseStreamReport {
+  url: string;
+  status: number;
+  provider_detected?: string | null;
+  ttft_ms?: number | null;
+  total_ms: number;
+  events_count: number;
+  tokens_count: number;
+  tokens_per_sec: number;
+  assembled_text: string;
+  events: SseEvent[];
+  airlocked: boolean;
+  compliance_receipt: ComplianceReceipt;
+  completed: boolean;
+}
+
+export type WsDirection = 'sent' | 'received';
+
+export interface WsFrame {
+  seq: number;
+  ts_utc: string;
+  offset_ms: number;
+  direction: WsDirection;
+  opcode: string;
+  payload: string;
+  is_json: boolean;
+}
+
+export interface WsStatusResponse {
+  connected: boolean;
+  url?: string | null;
+  airlocked: boolean;
+  frames: WsFrame[];
+}
+
+export interface GraphQlRequest {
+  url: string;
+  query: string;
+  variables?: unknown;
+  operation_name?: string | null;
+  headers: KeyValue[];
+  auth: AuthConfig;
+  timeout_ms: number;
+  airlock: boolean;
+}
+
+export interface GraphQlResponse {
+  status: number;
+  total_ms: number;
+  data: unknown;
+  errors: unknown[];
+  extensions?: unknown;
+  has_errors: boolean;
+  headers: HeaderEntry[];
+  airlocked: boolean;
+  compliance_receipt: ComplianceReceipt;
+}
+
+export interface GraphQlArgInfo {
+  name: string;
+  arg_type: string;
+}
+
+export interface GraphQlFieldInfo {
+  name: string;
+  description?: string | null;
+  return_type: string;
+  args: GraphQlArgInfo[];
+}
+
+export interface GraphQlTypeInfo {
+  name: string;
+  kind: string;
+  fields: string[];
+}
+
+export interface GraphQlSchemaSummary {
+  query_type?: string | null;
+  mutation_type?: string | null;
+  subscription_type?: string | null;
+  queries: GraphQlFieldInfo[];
+  mutations: GraphQlFieldInfo[];
+  types: GraphQlTypeInfo[];
+  source: string;
+}
+
+export interface GrpcMethodInfo {
+  service: string;
+  method: string;
+  full_path: string;
+  input_type: string;
+  output_type: string;
+  client_streaming: boolean;
+  server_streaming: boolean;
+}
+
+export interface GrpcSchemaSummary {
+  services: string[];
+  methods: GrpcMethodInfo[];
+}
+
+export interface GrpcCallRequest {
+  endpoint: string;
+  proto_files: string[];
+  include_dirs: string[];
+  service: string;
+  method: string;
+  request_json: unknown;
+  metadata: KeyValue[];
+  auth: AuthConfig;
+  timeout_ms: number;
+  airlock: boolean;
+}
+
+export interface GrpcCallResponse {
+  endpoint: string;
+  full_path: string;
+  grpc_status: number;
+  grpc_status_name: string;
+  grpc_message?: string | null;
+  total_ms: number;
+  messages: unknown[];
+  response_headers: HeaderEntry[];
+  response_trailers: HeaderEntry[];
+  airlocked: boolean;
+  compliance_receipt: ComplianceReceipt;
+}

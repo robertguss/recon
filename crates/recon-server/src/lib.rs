@@ -12,6 +12,7 @@ use axum::routing::{delete, get, post};
 use recon_airlock::{MaskConfig, MaskEngine};
 use recon_core::Workspace;
 use recon_flight::{FlightQuery, FlightStore};
+use recon_proto::WsSession;
 use recon_proxy::{RunningMockServer, RunningShadowProxy};
 use recon_scan::ScanReport;
 use recon_wire::{WireClient, WireClientConfig};
@@ -54,6 +55,8 @@ pub struct ServerState {
     pub mock_handle: Arc<tokio::sync::Mutex<Option<RunningMockServer>>>,
     /// Optional running Shadow Mirror handle.
     pub shadow_handle: Arc<tokio::sync::Mutex<Option<RunningShadowProxy>>>,
+    /// Optional interactive WebSocket console session.
+    pub ws_session: Arc<tokio::sync::Mutex<Option<WsSession>>>,
     /// Bound socket address.
     listen_addr: Arc<SocketAddr>,
 }
@@ -123,6 +126,7 @@ pub async fn start_server(
         last_scan: Arc::new(RwLock::new(None)),
         mock_handle: Arc::new(tokio::sync::Mutex::new(None)),
         shadow_handle: Arc::new(tokio::sync::Mutex::new(None)),
+        ws_session: Arc::new(tokio::sync::Mutex::new(None)),
         listen_addr: Arc::new(actual_addr),
     };
 
@@ -239,11 +243,29 @@ pub fn build_router(state: ServerState) -> Router {
         )
         .route("/api/v1/shadow/start", post(routes::shadow_start_handler))
         .route("/api/v1/shadow/stop", post(routes::shadow_stop_handler))
+        .route("/api/v1/sse/stream", post(routes::sse_stream_handler))
+        .route("/api/v1/ws/connect", post(routes::ws_connect_handler))
+        .route("/api/v1/ws/send", post(routes::ws_send_handler))
+        .route("/api/v1/ws/close", post(routes::ws_close_handler))
+        .route("/api/v1/ws/status", get(routes::ws_status_handler))
+        .route("/api/v1/graphql/run", post(routes::graphql_run_handler))
+        .route(
+            "/api/v1/graphql/introspect",
+            post(routes::graphql_introspect_handler),
+        )
+        .route("/api/v1/grpc/inspect", post(routes::grpc_inspect_handler))
+        .route("/api/v1/grpc/call", post(routes::grpc_call_handler))
         .route("/_sandbox/{env}/v1/students", get(routes::sandbox_students))
         .route(
             "/_sandbox/{env}/v1/students-paged",
             get(routes::sandbox_students_paged),
         )
+        .route(
+            "/_sandbox/{env}/v1/ai/stream",
+            get(routes::sandbox_ai_stream).post(routes::sandbox_ai_stream),
+        )
+        .route("/_sandbox/{env}/graphql", post(routes::sandbox_graphql))
+        .route("/_sandbox/ws/echo", get(routes::sandbox_ws_echo))
         .route(
             "/_sandbox/local/v1/enrollments",
             post(routes::sandbox_create_enrollment),

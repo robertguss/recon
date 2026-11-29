@@ -203,7 +203,7 @@ pub fn routes() -> Router {
             .contains("E_AGENT_POLICY_DENIED")
     );
 
-    // 4. Phase 3 MCP checks: tools/list == 15, load caps & policy, paginate airlock, mock export Zero-PII, flow run
+    // 4. Phase 3 & 4 MCP checks: tools/list == 19, load caps & policy, paginate airlock, mock export Zero-PII, flow run
     let list_req = json!({ "jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {} });
     cli_w
         .write_all(format!("{list_req}\n").as_bytes())
@@ -212,7 +212,7 @@ pub fn routes() -> Router {
     cli_w.flush().await.unwrap();
     let list_line = lines.next_line().await.unwrap().unwrap();
     let list_val: Value = serde_json::from_str(&list_line).unwrap();
-    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 19);
 
     // Reject total_requests > 500
     let over_cap = json!({
@@ -388,6 +388,195 @@ pub fn routes() -> Router {
         flow_val["result"]["isError"], false,
         "flow failed: {flow_line}"
     );
+
+    // 5. Phase 4 MCP checks: recon_sse_stream, recon_ws_exchange, recon_graphql, recon_grpc_call
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"clara.realstudent@school.edu\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )),
+        )
+        .mount(&mock)
+        .await;
+
+    let sse_req = json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_sse_stream",
+            "arguments": {
+                "url": format!("{}/v1/chat/completions", mock.uri()),
+                "method": "POST",
+                "max_events": 10
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{sse_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let sse_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!sse_line.contains("clara.realstudent@school.edu"));
+    let sse_val: Value = serde_json::from_str(&sse_line).unwrap();
+    assert_eq!(
+        sse_val["result"]["isError"], false,
+        "sse failed: {sse_line}"
+    );
+
+    // Start local WebSocket echo server to verify recon_ws_exchange + Zero-PII Airlock
+    use futures_util::{SinkExt, StreamExt};
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await
+            && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+        {
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_text() || msg.is_binary() {
+                    let _ = ws.send(msg).await;
+                } else if msg.is_close() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let ws_req = json!({
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_ws_exchange",
+            "arguments": {
+                "url": format!("ws://{ws_addr}/ws"),
+                "messages": ["ping clara.realstudent@school.edu"],
+                "max_receive": 2,
+                "timeout_ms": 2000
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{ws_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let ws_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!ws_line.contains("clara.realstudent@school.edu"));
+    let ws_val: Value = serde_json::from_str(&ws_line).unwrap();
+    assert_eq!(ws_val["result"]["isError"], false, "ws failed: {ws_line}");
+
+    // GraphQL query via Airlock + policy guard on non-local mutation
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "student": {
+                    "full_name": "Clara Realstudent",
+                    "email": "clara.realstudent@school.edu"
+                }
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let gql_req = json!({
+        "jsonrpc": "2.0",
+        "id": 52,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_graphql",
+            "arguments": {
+                "url": format!("{}/graphql", mock.uri()),
+                "query": "{ student { full_name email } }"
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{gql_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let gql_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!gql_line.contains("Clara Realstudent"));
+    assert!(!gql_line.contains("clara.realstudent@school.edu"));
+    let gql_val: Value = serde_json::from_str(&gql_line).unwrap();
+    assert_eq!(
+        gql_val["result"]["isError"], false,
+        "gql failed: {gql_line}"
+    );
+
+    let gql_blocked = json!({
+        "jsonrpc": "2.0",
+        "id": 53,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_graphql",
+            "arguments": {
+                "url": "https://staging.example.edu/graphql",
+                "query": "mutation { deleteStudent(id: 1) }",
+                "env": "staging"
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{gql_blocked}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let gql_b_line = lines.next_line().await.unwrap().unwrap();
+    let gql_b_val: Value = serde_json::from_str(&gql_b_line).unwrap();
+    assert_eq!(gql_b_val["result"]["isError"], true);
+    assert!(
+        gql_b_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("E_AGENT_POLICY_DENIED")
+    );
+
+    // Zero-protoc native .proto inspection via recon_grpc_call
+    std::fs::write(
+        dir.path().join("echo.proto"),
+        r#"syntax = "proto3";
+package mcpdemo;
+service EchoService {
+  rpc SayHello (HelloReq) returns (HelloRes);
+}
+message HelloReq { string name = 1; }
+message HelloRes { string greeting = 1; }
+"#,
+    )
+    .unwrap();
+    let grpc_req = json!({
+        "jsonrpc": "2.0",
+        "id": 54,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_grpc_call",
+            "arguments": {
+                "proto_files": ["echo.proto"],
+                "inspect_only": true
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{grpc_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let grpc_line = lines.next_line().await.unwrap().unwrap();
+    let grpc_val: Value = serde_json::from_str(&grpc_line).unwrap();
+    assert_eq!(
+        grpc_val["result"]["isError"], false,
+        "grpc inspect failed: {grpc_line}"
+    );
+    assert!(grpc_line.contains("EchoService"));
 
     cli_w.shutdown().await.unwrap();
     drop(lines);

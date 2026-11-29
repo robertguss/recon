@@ -1,36 +1,156 @@
 # Recon
 
-> **The free, open-source, code- and agent-ready API reconnaissance console, PII airlock, and local flight recorder for humans and AI agents.**
+**Local-first, Git-native, code-aware & agent-safe API engineering studio — built in Rust.**
 
-Zero Electron bloat. Zero accounts. Zero paywalls. Zero telemetry. Dual-licensed under `MIT OR Apache-2.0`.
+Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections, an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, native real-time & typed protocols (SSE/AI streams, WebSocket, GraphQL, zero-`protoc` gRPC), and a 19-tool Model Context Protocol (MCP) server for AI coding agents.
 
-## Highlights (Phase 1)
+---
 
-- **Git-Native Collections + 10-Second Migration:** Human-readable `.http` files + `.recon.toml` workspaces, plus lossless importers for pasted `curl`, Postman v2.1, Insomnia v4, Bruno `.bru`, OpenAPI 3.0/3.1, and Chrome HAR 1.2.
-- **Pure Rust HTTP/1.1 + HTTP/2 Engine (`recon-wire`):** Microsecond **DNS → TCP → TLS (+ X.509 cert) → TTFB → Download** waterfall, gzip/brotli/deflate decoding, redirect chain capture, and parallel **Twin-Run** (`local` vs `staging` side-by-side).
-- **Local SQLite WAL + FTS5 Flight Recorder (`recon-flight`):** Full-text search across every historical request/response (`Cmd+Shift+F`), **Semantic Time-Travel Diff** with 1-click volatile field ignoring, and a tamper-evident **SHA-256 Compliance Ledger**.
-- **Dual-View `maskkeel` PII Airlock & Outbound Secret Firewall (`recon-airlock`):**
-  - physically blocks host-scoped credentials before a single byte hits an unauthorized socket,
-  - deterministically pseudonymizes PII with byte-identical `maskkeel` (`MASKKEEL_SALT`) HMAC-SHA256 parity so dev DB fixtures and AI API responses join seamlessly with zero real PII entering LLM context windows,
-  - provides 1-keystroke **Screen-Share Blur Mode (`P`)** and verifiable **Zero-PII Compliance Receipts**.
-- **Human + Coding Agent Live Cockpit (`recon mcp` + `recon-cli`):** Native stdio MCP server gated by Airlock + Agent Policy Guardrails, streaming `[agent]` runs live into the **Linear-grade UI** (`recon ui` or Tauri v2 desktop app), alongside a Keel-standard CLI (`--format auto|human|agent|json`, unlimited CI runner, `recon skill`).
+## Why Recon? (Honest Comparison)
+
+| Capability | **Recon** | **Postman** | **Bruno** | **Insomnia** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Account / Cloud Lock-in** | **Zero** — 100% offline & local-first | Account required; cloud sync default | Offline core (paid Team/Pro features) | Offline Scratch Pad; cloud account pushed |
+| **Runtime Footprint** | **Single native Rust binary** + optional Tauri v2 shell | Electron desktop (~350MB+) | Electron desktop | Electron desktop |
+| **Collection Storage** | Plain **Git-native `.http`** files + `# @handler` links | Proprietary JSON | Custom `.bru` DSL | JSON / YAML DB export |
+| **Outbound Secret Leak Firewall** | **Typestate-enforced** host-scoped secret taint guard | Basic secret masking in UI only | `.env` gitignore | Manual env vars |
+| **PII Airlock & Compliance Receipts** | **Deterministic `maskkeel` HMAC-SHA256**, zero-leak check, SHA-256 receipt | Not built-in | Not built-in | Not built-in |
+| **CI Runner Limits** | **Unlimited** local/CI (`recon test`, exit `0`/`1`/`2`) | Collection runner limits on free tiers | Unlimited CLI | Inso CLI |
+| **Code-to-Collection Drift Radar** | **Tree-sitter AST + OpenAPI + Flight** 3-way drift & ODCS v3.2.0 | OpenAPI lint only | None | OpenAPI lint |
+| **SSE / AI Stream Telemetry** | **OpenAI / Anthropic / Gemini token decoder, TTFT & tok/s** | Basic SSE stream view | Basic SSE | Basic SSE |
+| **Native gRPC (Zero `protoc`)** | **Pure Rust `protox` + `prost-reflect`** over HTTP/2 (`h2`/`h2c`) | Requires `.proto` upload / electron | Experimental | Requires local setup |
+| **Micro-Load & DAG Flows** | **Built-in `HdrHistogram` SLA runner + TOML DAGs + `fetchkeel` export** | Cloud runner limits | Sequential runs only | Basic chaining |
+| **AI Agent / MCP Integration** | **19-tool stdio MCP server** strictly behind Policy & PII Airlock | External/beta cloud agent | Not built-in | Not built-in |
+
+---
+
+## Core Safety Architecture
+
+1. **Outbound Secret Leak Firewall (Typestate-Enforced):** Secrets flagged in `.recon.toml` or environments with `allowed_hosts = ["api.example.com"]` carry tracked `TaintSpan` taint tags. Sending a tainted secret to an unauthorized host or localhost bypass fails compile-verified wire checks (`E_FIREWALL_BLOCKED`, HTTP `403`, CLI exit `1`) unless explicitly overridden per request.
+2. **Zero-PII Airlock (`maskkeel` Parity):** Every AI/MCP tool response, Zero-PII Bug Report Capsule, Mock Pack snapshot, and `--airlock` CLI invocation scrubs `Authorization` / `Bearer` / Basic credentials, pseudonymizes sensitive columns and free-text PII deterministically using `MASKKEEL_SALT`, and verifies zero raw tokens remain before issuing a cryptographic `ComplianceReceipt`.
+3. **Agent Policy Guardrails:** Mutating HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`), GraphQL mutations, gRPC mutations, and `recon_load_test` targets are evaluated by `AgentPolicyEvaluator` against `.recon.toml` rules (`allow_load_envs` defaults to loopback-only; MCP load tests capped at `500` requests / `25` concurrency).
+
+---
 
 ## Quick Start
 
+Initialize a self-contained demo workspace (includes `.http` collections, environments, `mask.toml`, offline sandbox routes, and firewall drills):
+
 ```bash
-# Scaffold a demo workspace
+cargo install --path crates/recon-cli
+
+mkdir recon-demo && cd recon-demo
 recon init --demo
-
-# Launch the Linear-grade web UI (single embedded binary)
-recon ui
-
-# Run unlimited CI checks on your .http collection
-recon test --env local
-
-# Inspect with an AI coding agent safely over stdio MCP
-recon mcp
 ```
 
-## License
+Launch the Linear-grade web studio (with built-in offline REST, GraphQL, SSE/AI stream, and WebSocket sandboxes):
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+```bash
+recon ui
+```
+
+Run requests, Twin-Runs, CI suites, code scanning, contracts, workflows, and modern protocols from your terminal:
+
+```bash
+# Execute all saved .http requests & assertions (exit 0 pass, 1 assertion/SLA/firewall fail, 2 error)
+recon test --env local
+
+# Twin-Run a request concurrently across two environments and inspect the semantic diff
+recon twin "List Students" --env-a local --env-b staging
+
+# Scan source code via Tree-sitter AST and link routes to `.http` files (# @handler)
+recon scan . --sync
+recon drift --fail-on-breaking
+
+# Infer or validate ODCS v3.2.0 contracts & export Zero-PII Bug Report Capsules
+recon contract infer <run-id> -o api.odcs.yaml
+recon capsule export <run-id> -o bug.capsule.json
+
+# Freeze-to-Mock localhost twin, Reverse Capture Proxy, Shadow Mirror, and Save-Watch
+recon mock --airlock --port 4010
+recon proxy --target http://127.0.0.1:8080 --port 8081
+recon shadow --primary http://127.0.0.1:8080 --candidate http://127.0.0.1:8081
+recon watch --drift
+
+# Declarative DAG workflows, HdrHistogram micro-load SLA checks, & fetchkeel pagination
+recon flow run flows/onboard.flow.toml
+recon load "List Students" -n 100 -c 10 --p99-budget-ms 150
+recon paginate "List Students" --airlock --emit-fetchkeel stream.toml
+
+# Real-time & schema-typed protocols (Phase 4)
+recon sse "{{base_url}}/v1/ai/stream" --method POST --airlock
+recon ws "ws://127.0.0.1:8080/_sandbox/ws/echo" --send '{"ping":true}' --airlock
+recon graphql "{{base_url}}/graphql" --introspect
+recon graphql "{{base_url}}/graphql" --query "{ students { student_id email } }" --airlock
+recon grpc --inspect --proto api/service.proto
+recon grpc http://127.0.0.1:50051 --proto api/service.proto --service demo.Greeter --method SayHello --data '{"name":"Ada"}' --airlock
+```
+
+---
+
+## Workspace Crates Architecture (Phases 1–4)
+
+All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV `1.90`, and zero panics across FFI/network boundaries.
+
+| Crate | Purpose |
+| :--- | :--- |
+| [`recon-core`](file:///home/exedev/Projects/recon/crates/recon-core) | Git-native `.http` parser/serializer, importers (curl, Postman v2.1, Insomnia v4, Bruno `.bru`, OpenAPI 3, HAR), semantic JSON diff, code/type generators |
+| [`recon-airlock`](file:///home/exedev/Projects/recon/crates/recon-airlock) | Typestate Outbound Secret Firewall (`inspect_outbound`), deterministic `maskkeel` PII pseudonymizer, Reversible Alias Map, Zero-PII `ComplianceReceipt` |
+| [`recon-wire`](file:///home/exedev/Projects/recon/crates/recon-wire) | Hyper/Rustls HTTP/1.1 & HTTP/2 wire engine with DNS/TCP/TLS/TTFB/Download timing waterfall, TLS/mTLS cert telemetry, cookie jar |
+| [`recon-flight`](file:///home/exedev/Projects/recon/crates/recon-flight) | Append-only SHA-256 hash-chained SQLite Flight Recorder, FTS5 full-text search, volatile path ignore rules |
+| [`recon-scan`](file:///home/exedev/Projects/recon/crates/recon-scan) | Tree-sitter multi-language code scanner (Rust/Axum/Actix, TS/Express/Next/Fastify, Python/FastAPI/Flask, Go/Gin/Chi, Ruby/Rails, Elixir/Phoenix) |
+| [`recon-contracts`](file:///home/exedev/Projects/recon/crates/recon-contracts) | Three-way Drift Radar, ODCS v3.2.0 (`datakeel`) schema inference/validation, verifiable Zero-PII `.capsule.json` export & replay |
+| [`recon-proxy`](file:///home/exedev/Projects/recon/crates/recon-proxy) | Freeze-to-Mock localhost server with Chaos injection, zero-cert Reverse Capture Proxy, Shadow Mirror, live `notify` Watch Daemon |
+| [`recon-lab`](file:///home/exedev/Projects/recon/crates/recon-lab) | Topological DAG workflow engine (`*.flow.toml`), `HdrHistogram` micro-load tester with p95/p99 SLA budgets, smart pagination + `fetchkeel` TOML synthesis |
+| [`recon-proto`](file:///home/exedev/Projects/recon/crates/recon-proto) | SSE & OpenAI/Anthropic/Gemini LLM stream inspector (TTFT & tok/s), interactive/scripted WebSockets, GraphQL + `__schema`, pure-Rust zero-`protoc` gRPC |
+| [`recon-mcp`](file:///home/exedev/Projects/recon/crates/recon-mcp) | 19-tool stdio JSON-RPC 2.0 MCP server strictly gated by Agent Policy & PII Airlock |
+| [`recon-server`](file:///home/exedev/Projects/recon/crates/recon-server) | Localhost Axum + WebSocket server embedding `ui/dist/` and offline protocol sandboxes |
+| [`recon-cli`](file:///home/exedev/Projects/recon/crates/recon-cli) | Unified `recon` CLI with TTY-aware `--format auto\|human\|agent\|json` and bundled `SKILL.md` generator |
+| [`recon-desktop`](file:///home/exedev/Projects/recon/apps/desktop/src-tauri) | Native Tauri v2 desktop wrapper reusing `recon-server` directly (zero Electron) |
+
+---
+
+## MCP Configuration for AI Coding Agents (19 Tools)
+
+Add Recon to **Claude Code**, **Codex**, or **Cursor** (`~/.claude.json`, `.mcp.json`, or Cursor MCP settings):
+
+```json
+{
+  "mcpServers": {
+    "recon": {
+      "command": "recon",
+      "args": ["--workspace", "/path/to/your/project", "mcp"],
+      "env": {
+        "MASKKEEL_SALT": "your-team-deterministic-salt"
+      }
+    }
+  }
+}
+```
+
+Available MCP tools exposed over stdio JSON-RPC 2.0:
+- **Collections & Discovery:** `recon_list_workspace`, `recon_get_request`, `recon_scan_codebase`, `recon_drift_report`
+- **Safe Execution & Comparison:** `recon_send_request`, `recon_twin_run`, `recon_diff_runs`, `recon_inspect_run`, `recon_search_history`
+- **Compliance & Incident Sharing:** `recon_airlock_verify`, `recon_export_capsule`, `recon_mock_export`
+- **Workflows, Load & Ingestion:** `recon_run_flow`, `recon_load_test`, `recon_paginate`
+- **Real-Time & Typed Protocols:** `recon_sse_stream`, `recon_ws_exchange`, `recon_graphql`, `recon_grpc_call`
+
+---
+
+## Development Verification
+
+```bash
+# Build embedded UI first (required before final Rust tests)
+cd ui && pnpm install && pnpm typecheck && pnpm test && pnpm build && cd ..
+
+# Run full Rust workspace quality gates
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-targets
+cargo test --workspace --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# Check Tauri desktop wrapper
+cd apps/desktop/src-tauri && cargo check && cargo clippy --all-targets -- -D warnings
+```

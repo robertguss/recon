@@ -299,6 +299,98 @@ Authorization: Bearer {{PROD_STRIPE_KEY}}
     .await
     .unwrap();
 
+    // Phase 4: SSE / AI Stream via Airlock + GraphQL introspect & query + gRPC zero-protoc inspect
+    Mock::given(method("GET"))
+        .and(path("/v1/ai/stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+                    "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"ada.real@college.edu\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "student": { "email": "ada.real@college.edu", "program": "MDiv" }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let d7 = dir.path().to_path_buf();
+    let sse_url = format!("{}/v1/ai/stream", server.uri());
+    let gql_url = format!("{}/graphql", server.uri());
+    let proto_path = dir.path().join("demo.proto");
+    std::fs::write(
+        &proto_path,
+        r#"syntax = "proto3";
+package cli.demo;
+service Greeter {
+  rpc SayHello (HelloReq) returns (HelloRes);
+}
+message HelloReq { string name = 1; }
+message HelloRes { string message = 1; }
+"#,
+    )
+    .unwrap();
+    let proto_clone = proto_path.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let sse_out = recon_cmd()
+            .args(["--workspace"])
+            .arg(&d7)
+            .args(["sse", &sse_url, "--airlock", "--format", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let sse_str = String::from_utf8(sse_out).unwrap();
+        assert!(!sse_str.contains("ada.real@college.edu"));
+        assert!(sse_str.contains("\"airlocked\": true"));
+
+        let gql_out = recon_cmd()
+            .args(["--workspace"])
+            .arg(&d7)
+            .args([
+                "graphql",
+                &gql_url,
+                "--query",
+                "{ student { email program } }",
+                "--airlock",
+                "--format",
+                "json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let gql_str = String::from_utf8(gql_out).unwrap();
+        assert!(!gql_str.contains("ada.real@college.edu"));
+        assert!(gql_str.contains("\"airlocked\": true"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d7)
+            .args(["grpc", "--inspect", "--proto"])
+            .arg(&proto_clone)
+            .args(["--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cli.demo.Greeter"))
+            .stdout(predicate::str::contains("SayHello"));
+    })
+    .await
+    .unwrap();
+
     let exported_pack = std::fs::read_to_string(&mock_pack_path).unwrap();
     assert!(!exported_pack.contains("ada.real@college.edu"));
     assert!(!exported_pack.contains("123-45-6789"));

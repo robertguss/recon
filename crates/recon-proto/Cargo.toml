@@ -1,0 +1,37 @@
+[package]
+name = "recon-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Modern protocol suite for Recon: SSE & AI/LLM stream inspector, WebSocket interactive/scripted client, GraphQL introspection studio, and pure-Rust zero-protoc native gRPC client."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+protox.workspace = true
+recon-airlock.workspace = true
+recon-core.workspace = true
+recon-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
