@@ -8,7 +8,7 @@ on:
       tag:
         description: Optional tag name for dry-run packaging
         required: false
-        default: v0.1.0
+        default: v0.2.0
 
 permissions:
   contents: write
@@ -179,6 +179,51 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate Homebrew formula (recon.rb)
+        working-directory: release-assets
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          SHA_MAC_ARM="$(sha256sum "recon-${TAG}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')"
+          SHA_MAC_X64="$(sha256sum "recon-${TAG}-x86_64-apple-darwin.tar.gz" | awk '{print $1}')"
+          SHA_LIN_X64="$(sha256sum "recon-${TAG}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+          cat > recon.rb <<EOF
+          class Recon < Formula
+            desc "Local-first, Git-native, code-aware & agent-safe API engineering studio"
+            homepage "https://github.com/robertguss/recon"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              on_arm do
+                url "https://github.com/robertguss/recon/releases/download/${TAG}/recon-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              end
+              on_intel do
+                url "https://github.com/robertguss/recon/releases/download/${TAG}/recon-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/robertguss/recon/releases/download/${TAG}/recon-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "recon"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/recon --version")
+            end
+          end
+          EOF
+          ruby -c recon.rb
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets

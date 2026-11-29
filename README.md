@@ -40,6 +40,49 @@ Recon combines an embedded Linear-grade multi-tab web & Tauri v2 desktop client 
 
 ---
 
+## Install
+
+### Shell One-Liner (Linux & macOS, SHA-256 Verified)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robertguss/recon/main/scripts/install.sh | sh
+```
+
+### Cargo Binstall / Cargo / Homebrew / Desktop App
+
+```bash
+# Prebuilt binary via cargo-binstall
+cargo binstall recon-cli
+
+# Or build from source
+cargo install --path crates/recon-cli
+
+# Or Homebrew (macOS ARM64/x64 & Linux x64 formula attached to each release)
+brew install https://github.com/robertguss/recon/releases/latest/download/recon.rb
+```
+
+Native Tauri v2 Desktop installers (`.dmg`, `.AppImage`, `.deb`, `.rpm`, `.msi`, `.exe`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/robertguss/recon/releases).
+
+---
+
+## GitHub Actions CI Drop-In
+
+```yaml
+- uses: robertguss/recon@v0.2.0
+  with:
+    env: staging
+    mode: both
+    data: tests/cases.csv
+    openapi-spec: docs/openapi.yaml
+    junit: recon-junit.xml
+    sarif: recon-drift.sarif
+    fail-on-breaking: 'true'
+```
+
+Generates `$GITHUB_STEP_SUMMARY` tables alongside JUnit XML and SARIF 2.1.0 outputs using SHA-256 verified release binaries.
+
+---
+
 ## Quick Start
 
 Initialize a self-contained demo workspace (includes `.http` collections, environments, `mask.toml`, offline sandbox routes, and firewall drills):
@@ -105,6 +148,11 @@ recon vault list --format json
 recon auth status
 recon auth oauth2-token --token-url http://127.0.0.1:8787/_sandbox/oauth/token --client-id demo --client-secret secret
 recon auth sign-preview --scheme aws_sigv4 --url https://iam.amazonaws.com/?Action=ListUsers --access-key-id AKIDEXAMPLE --secret age://AWS_SECRET --region us-east-1 --service iam
+
+# Transport overrides & persistent CLI cookie jar (auto-inherits `.recon/network.json` when present)
+recon --cookie-jar .recon/cookies.json --proxy http://127.0.0.1:8888 --no-proxy localhost,.internal send "List Students"
+recon --ca-cert ./ca.pem --client-cert ./client.pem --client-key ./client.key test --env staging
+recon --no-network-config send "List Students"
 ```
 
 ---

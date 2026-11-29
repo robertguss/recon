@@ -6,7 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Added
+- **Phase 9 — Distribution, CI Drop-In & CLI Transport Parity:**
+  - `recon-cli`: Global transport flags (`--proxy`, `--no-proxy`, `--ca-cert`, `--client-cert`, `--client-key`, `--cookies`, `--cookie-jar <PATH>`, `--no-network-config`) with automatic `.recon/network.json` inheritance across `send`, `twin`, `test`, `capsule reproduce`, `watch`, `flow`, `load`, `paginate`, `graphql`, and `auth`.
+  - Composite GitHub Action (`action.yml`) downloading SHA-256 verified release binaries across Linux, macOS (ARM64/x64), and Windows, running `recon test` / `recon drift --sarif`, and publishing `$GITHUB_STEP_SUMMARY` + JUnit/SARIF outputs.
+  - One-line SHA-256 verified shell installer (`scripts/install.sh`), `cargo-binstall` metadata in `recon-cli`, and auto-generated Homebrew formula (`recon.rb`) uploaded alongside release assets and `SHA256SUMS.txt`.
 - **Phase 8 — Desktop & Workbench Craft:**
   - `recon-wire`: RFC 6265 `CookieJar` (automatic `Set-Cookie` capture & injection across hops/redirects, `Max-Age`/`Expires`, `Domain`/`Path`/`Secure`/`HttpOnly`), custom Root CA + mTLS client identity (`TlsClientIdentity`), and HTTP / HTTPS `CONNECT` tunnel proxy with `no_proxy` bypass rules.
   - `recon-server`: Live hot-swappable workspaces (`ServerState::switch_workspace`, `/api/v1/workspaces/recent`, `/api/v1/workspaces/switch`, `/api/v1/workspaces/pick`), WebSocket `workspace_switched` broadcast, and `/api/v1/network/settings` + `/api/v1/network/cookies` APIs with `.recon/network.json` persistence and proxy password redaction.

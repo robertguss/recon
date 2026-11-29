@@ -45,7 +45,7 @@ use recon_proxy::{
 };
 use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
 use recon_script::{PostScriptResponse, run_post_script, run_pre_script};
-use recon_wire::{WireClient, WireClientConfig};
+use recon_wire::{CookieJar, ProxySettings, StoredCookie, WireClient};
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -82,8 +82,144 @@ struct Cli {
     )]
     salt: String,
 
+    #[command(flatten)]
+    transport: TransportFlags,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct TransportFlags {
+    /// Route outbound HTTP/HTTPS requests through `<URL>` (e.g. `http://127.0.0.1:8888`).
+    #[arg(long, global = true)]
+    proxy: Option<String>,
+
+    /// Comma-separated or repeatable bypass hosts/suffixes (`localhost`, `.internal`, `*.corp`).
+    #[arg(long, global = true, value_delimiter = ',')]
+    no_proxy: Vec<String>,
+
+    /// Custom Root CA certificate bundle PEM file for outbound TLS verification.
+    #[arg(long, global = true)]
+    ca_cert: Option<PathBuf>,
+
+    /// Client certificate PEM file for mutual TLS (mTLS).
+    #[arg(long, global = true)]
+    client_cert: Option<PathBuf>,
+
+    /// Client private key PEM file for mutual TLS (mTLS).
+    #[arg(long, global = true)]
+    client_key: Option<PathBuf>,
+
+    /// Enable in-memory RFC 6265 Cookie Jar capture & injection across requests and redirects.
+    #[arg(long, global = true)]
+    cookies: bool,
+
+    /// Load & persist cookies as JSON (`Vec<StoredCookie>`) at `<PATH>` (implies `--cookies`).
+    #[arg(long, global = true)]
+    cookie_jar: Option<PathBuf>,
+
+    /// Ignore workspace `.recon/network.json` transport defaults.
+    #[arg(long, global = true)]
+    no_network_config: bool,
+}
+
+struct CliWire {
+    client: WireClient,
+    jar: CookieJar,
+    persist_path: Option<PathBuf>,
+}
+
+impl CliWire {
+    fn persist_cookies(&self) -> Result<()> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create cookie jar directory `{}`",
+                    parent.display()
+                )
+            })?;
+        }
+        let encoded = serde_json::to_string_pretty(&self.jar.list())?;
+        std::fs::write(path, encoded)
+            .with_context(|| format!("failed to write cookie jar `{}`", path.display()))?;
+        Ok(())
+    }
+}
+
+fn build_cli_wire(root: &Path, flags: &TransportFlags) -> Result<CliWire> {
+    let mut settings = if !flags.no_network_config && root.join(".recon/network.json").exists() {
+        recon_server::workspaces::load_network_settings(root)
+    } else {
+        recon_server::workspaces::NetworkSettings {
+            enable_cookies: false,
+            proxy: ProxySettings::default(),
+            ca_pem_path: None,
+            client_cert_pem_path: None,
+            client_key_pem_path: None,
+        }
+    };
+
+    if let Some(proxy_url) = flags
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        settings.proxy.http_proxy = Some(proxy_url.to_string());
+        settings.proxy.https_proxy = Some(proxy_url.to_string());
+    }
+    if !flags.no_proxy.is_empty() {
+        for raw in &flags.no_proxy {
+            for part in raw.split(',') {
+                let cleaned = part.trim();
+                if !cleaned.is_empty() && !settings.proxy.no_proxy.iter().any(|x| x == cleaned) {
+                    settings.proxy.no_proxy.push(cleaned.to_string());
+                }
+            }
+        }
+    }
+    if let Some(ca) = &flags.ca_cert {
+        settings.ca_pem_path = Some(ca.display().to_string());
+    }
+    if let Some(cert) = &flags.client_cert {
+        settings.client_cert_pem_path = Some(cert.display().to_string());
+    }
+    if let Some(key) = &flags.client_key {
+        settings.client_key_pem_path = Some(key.display().to_string());
+    }
+    if flags.cookies || flags.cookie_jar.is_some() {
+        settings.enable_cookies = true;
+    }
+
+    let jar = CookieJar::new();
+    if let Some(jar_path) = &flags.cookie_jar
+        && jar_path.exists()
+    {
+        let raw = std::fs::read_to_string(jar_path)
+            .with_context(|| format!("failed to read cookie jar `{}`", jar_path.display()))?;
+        if !raw.trim().is_empty() {
+            let saved: Vec<StoredCookie> = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON in cookie jar `{}`", jar_path.display()))?;
+            for c in saved {
+                jar.set(c);
+            }
+        }
+    }
+
+    let client = recon_server::workspaces::build_wire_client(&settings, &jar)
+        .map_err(|e| anyhow::anyhow!("invalid transport configuration: {e}"))?;
+
+    Ok(CliWire {
+        client,
+        jar,
+        persist_path: flags.cookie_jar.clone(),
+    })
 }
 
 #[derive(Subcommand)]
@@ -866,13 +1002,16 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let fmt = cli.format.resolve();
+    let transport = cli.transport;
     match cli.command {
         Commands::Init(args) => cmd_init(&cli.workspace, args, fmt),
         Commands::Ui(args) => cmd_ui(&cli.workspace, &cli.salt, args).await,
-        Commands::Send(args) => cmd_send(&cli.workspace, &cli.salt, args, fmt).await,
-        Commands::Twin(args) => Box::pin(cmd_twin(&cli.workspace, args, fmt)).await,
+        Commands::Send(args) => cmd_send(&cli.workspace, &cli.salt, &transport, args, fmt).await,
+        Commands::Twin(args) => Box::pin(cmd_twin(&cli.workspace, &transport, args, fmt)).await,
         Commands::Diff(args) => cmd_diff(&cli.workspace, args, fmt).await,
-        Commands::Test(args) => Box::pin(cmd_test(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Test(args) => {
+            Box::pin(cmd_test(&cli.workspace, &cli.salt, &transport, args, fmt)).await
+        }
         Commands::History(args) => cmd_history(&cli.workspace, args, fmt).await,
         Commands::Search(args) => cmd_search(&cli.workspace, args, fmt).await,
         Commands::Import(args) => cmd_import(&cli.workspace, args, fmt),
@@ -881,24 +1020,44 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Scan(args) => cmd_scan(&cli.workspace, args, fmt).await,
         Commands::Drift(args) => cmd_drift(&cli.workspace, args, fmt).await,
         Commands::Contract(args) => cmd_contract(&cli.workspace, args, fmt).await,
-        Commands::Capsule(args) => cmd_capsule(&cli.workspace, &cli.salt, args, fmt).await,
-        Commands::Watch(args) => Box::pin(cmd_watch(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Capsule(args) => {
+            cmd_capsule(&cli.workspace, &cli.salt, &transport, args, fmt).await
+        }
+        Commands::Watch(args) => {
+            Box::pin(cmd_watch(&cli.workspace, &cli.salt, &transport, args, fmt)).await
+        }
         Commands::Mock(args) => cmd_mock(&cli.workspace, &cli.salt, args, fmt).await,
         Commands::Proxy(args) => cmd_proxy(&cli.workspace, &cli.salt, args, fmt).await,
         Commands::Shadow(args) => cmd_shadow(&cli.workspace, args, fmt).await,
-        Commands::Flow(args) => Box::pin(cmd_flow(&cli.workspace, &cli.salt, args, fmt)).await,
-        Commands::Load(args) => cmd_load(&cli.workspace, args, fmt).await,
+        Commands::Flow(args) => {
+            Box::pin(cmd_flow(&cli.workspace, &cli.salt, &transport, args, fmt)).await
+        }
+        Commands::Load(args) => cmd_load(&cli.workspace, &transport, args, fmt).await,
         Commands::Paginate(args) => {
-            Box::pin(cmd_paginate(&cli.workspace, &cli.salt, args, fmt)).await
+            Box::pin(cmd_paginate(
+                &cli.workspace,
+                &cli.salt,
+                &transport,
+                args,
+                fmt,
+            ))
+            .await
         }
         Commands::Sse(args) => Box::pin(cmd_sse(&cli.workspace, &cli.salt, args, fmt)).await,
         Commands::Ws(args) => Box::pin(cmd_ws(&cli.workspace, &cli.salt, args, fmt)).await,
         Commands::Graphql(args) => {
-            Box::pin(cmd_graphql(&cli.workspace, &cli.salt, args, fmt)).await
+            Box::pin(cmd_graphql(
+                &cli.workspace,
+                &cli.salt,
+                &transport,
+                args,
+                fmt,
+            ))
+            .await
         }
         Commands::Grpc(args) => Box::pin(cmd_grpc(&cli.workspace, &cli.salt, args, fmt)).await,
         Commands::Vault(args) => cmd_vault(&cli.workspace, args, fmt),
-        Commands::Auth(args) => Box::pin(cmd_auth(&cli.workspace, args, fmt)).await,
+        Commands::Auth(args) => Box::pin(cmd_auth(&cli.workspace, &transport, args, fmt)).await,
         Commands::Mcp => {
             let ctx = recon_mcp::McpContext::open(cli.workspace, &cli.salt)?;
             Box::pin(recon_mcp::run_stdio(ctx)).await?;
@@ -1086,7 +1245,13 @@ async fn cmd_ui(root: &Path, salt: &str, args: UiArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_send(
+    root: &Path,
+    salt: &str,
+    transport: &TransportFlags,
+    args: SendArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root)?;
     let env_name = args
         .env
@@ -1134,9 +1299,10 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
     }
 
     let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
-    let wire = WireClient::new(WireClientConfig::default());
+    let cli_wire = build_cli_wire(root, transport)?;
+    let wire = &cli_wire.client;
     let (resolved, taints) =
-        match Box::pin(prepare_request(root, &req, env, &wire, overrides_opt)).await {
+        match Box::pin(prepare_request(root, &req, env, wire, overrides_opt)).await {
             Ok(res) => res,
             Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
                 return Ok(emit_firewall_blocked(fmt, &violations));
@@ -1152,6 +1318,7 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
     };
 
     let mut resp = wire.send(cleared, &req.assertions).await?;
+    cli_wire.persist_cookies()?;
     let mut captured_vars: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     if let Some(post) = req.post_script.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1288,7 +1455,12 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
     })
 }
 
-async fn cmd_twin(root: &Path, args: TwinArgs, fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_twin(
+    root: &Path,
+    transport: &TransportFlags,
+    args: TwinArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root)?;
     let req = ws
         .find_request(&args.request)
@@ -1300,14 +1472,16 @@ async fn cmd_twin(root: &Path, args: TwinArgs, fmt: OutputFormat) -> Result<Exit
         .environment(Some(&args.env_b))
         .with_context(|| format!("environment `{}` not found", args.env_b))?;
 
-    let client = WireClient::new(WireClientConfig::default());
-    let (ra, ta) = Box::pin(prepare_request(root, req, Some(ea), &client, None)).await?;
-    let (rb, tb) = Box::pin(prepare_request(root, req, Some(eb), &client, None)).await?;
+    let cli_wire = build_cli_wire(root, transport)?;
+    let client = &cli_wire.client;
+    let (ra, ta) = Box::pin(prepare_request(root, req, Some(ea), client, None)).await?;
+    let (rb, tb) = Box::pin(prepare_request(root, req, Some(eb), client, None)).await?;
     let ca = inspect_outbound(ra, ta)?;
     let cb = inspect_outbound(rb, tb)?;
 
     let twin =
         Box::pin(client.twin_run(ca, cb, &req.assertions, &ws.config.volatile_paths)).await?;
+    cli_wire.persist_cookies()?;
 
     match fmt {
         OutputFormat::Json | OutputFormat::Agent => {
@@ -1394,14 +1568,21 @@ async fn cmd_diff(root: &Path, args: DiffArgs, fmt: OutputFormat) -> Result<Exit
     })
 }
 
-async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_test(
+    root: &Path,
+    salt: &str,
+    transport: &TransportFlags,
+    args: TestArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root)?;
     let env_name = args
         .env
         .clone()
         .unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
-    let wire = WireClient::new(WireClientConfig::default());
+    let cli_wire = build_cli_wire(root, transport)?;
+    let wire = &cli_wire.client;
     let flight = FlightStore::open(ws.flight_db_path())?;
     let mask_cfg = load_mask_config(&ws);
     let engine = MaskEngine::new(
@@ -1485,7 +1666,7 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
                 root,
                 &effective_req,
                 env,
-                &wire,
+                wire,
                 overrides_opt,
             ))
             .await
@@ -1699,6 +1880,7 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
     }
 
     flight.close().await?;
+    cli_wire.persist_cookies()?;
 
     if let Some(junit_path) = args.junit {
         if let Some(parent) = junit_path.parent()
@@ -2319,6 +2501,7 @@ async fn cmd_contract(root: &Path, args: ContractArgs, fmt: OutputFormat) -> Res
 async fn cmd_capsule(
     root: &Path,
     salt: &str,
+    transport: &TransportFlags,
     args: CapsuleArgs,
     fmt: OutputFormat,
 ) -> Result<ExitCode> {
@@ -2433,14 +2616,16 @@ async fn cmd_capsule(
             let raw = std::fs::read_to_string(&file)
                 .with_context(|| format!("failed to read `{}`", file.display()))?;
             let capsule: BugCapsule = serde_json::from_str(&raw)?;
-            let wire = WireClient::new(WireClientConfig::default());
+            let cli_wire = build_cli_wire(root, transport)?;
+            let wire = &cli_wire.client;
             let replay = replay_capsule(
-                &wire,
+                wire,
                 &capsule,
                 base_url.as_deref(),
                 &ws.config.volatile_paths,
             )
             .await?;
+            cli_wire.persist_cookies()?;
 
             match fmt {
                 OutputFormat::Json | OutputFormat::Agent => {
@@ -2513,6 +2698,7 @@ fn resolve_target_request(
 async fn run_impacted_batch(
     root: &Path,
     salt: &str,
+    transport: &TransportFlags,
     env_override: Option<&str>,
     changed: &[PathBuf],
     run_drift: bool,
@@ -2533,7 +2719,8 @@ async fn run_impacted_batch(
 
     let env_name = env_override.unwrap_or(&ws.config.default_env).to_string();
     let env = ws.environment(Some(&env_name));
-    let wire = WireClient::new(WireClientConfig::default());
+    let cli_wire = build_cli_wire(root, transport)?;
+    let wire = &cli_wire.client;
     let mask_cfg = load_mask_config(&ws);
     let engine = MaskEngine::new(
         salt,
@@ -2545,8 +2732,7 @@ async fn run_impacted_batch(
     let mut outcomes = Vec::new();
 
     for req in &sel.impacted_requests {
-        let (resolved, taints) = match Box::pin(prepare_request(root, req, env, &wire, None)).await
-        {
+        let (resolved, taints) = match Box::pin(prepare_request(root, req, env, wire, None)).await {
             Ok(res) => res,
             Err(e) => {
                 all_ok = false;
@@ -2687,6 +2873,7 @@ async fn run_impacted_batch(
 async fn cmd_watch(
     root: &Path,
     salt: &str,
+    transport: &TransportFlags,
     args: WatchArgs,
     fmt: OutputFormat,
 ) -> Result<ExitCode> {
@@ -2695,6 +2882,7 @@ async fn cmd_watch(
         let ok = Box::pin(run_impacted_batch(
             &watch_root,
             salt,
+            transport,
             args.env.as_deref(),
             &[],
             args.drift,
@@ -2715,6 +2903,7 @@ async fn cmd_watch(
     let root_owned = watch_root.clone();
     let salt_owned = salt.to_string();
     let env_owned = args.env;
+    let transport_owned = transport.clone();
     let want_drift = args.drift;
 
     run_watch_loop(
@@ -2726,8 +2915,10 @@ async fn cmd_watch(
             let r = root_owned.clone();
             let s = salt_owned.clone();
             let e = env_owned.clone();
+            let t = transport_owned.clone();
             async move {
-                let _ = run_impacted_batch(&r, &s, e.as_deref(), &changed, want_drift, fmt).await;
+                let _ =
+                    run_impacted_batch(&r, &s, &t, e.as_deref(), &changed, want_drift, fmt).await;
             }
         },
         None,
@@ -2904,7 +3095,13 @@ async fn cmd_shadow(root: &Path, args: ShadowArgs, fmt: OutputFormat) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_flow(root: &Path, salt: &str, args: FlowArgs, fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_flow(
+    root: &Path,
+    salt: &str,
+    transport: &TransportFlags,
+    args: FlowArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root)?;
     match args.cmd {
         FlowSubcommand::List => {
@@ -2963,7 +3160,8 @@ async fn cmd_flow(root: &Path, salt: &str, args: FlowArgs, fmt: OutputFormat) ->
                 }
             };
 
-            let wire = WireClient::new(WireClientConfig::default());
+            let cli_wire = build_cli_wire(root, transport)?;
+            let wire = &cli_wire.client;
             let flight = FlightStore::open(ws.flight_db_path())?;
             let mask_cfg = load_mask_config(&ws);
             let engine = MaskEngine::new(
@@ -2976,7 +3174,7 @@ async fn cmd_flow(root: &Path, salt: &str, args: FlowArgs, fmt: OutputFormat) ->
                 &ws,
                 &env_name,
                 ActorKind::Cli,
-                &wire,
+                wire,
                 Some(&flight),
                 &engine,
                 &mask_cfg,
@@ -2984,6 +3182,7 @@ async fn cmd_flow(root: &Path, salt: &str, args: FlowArgs, fmt: OutputFormat) ->
             ))
             .await?;
             flight.close().await?;
+            cli_wire.persist_cookies()?;
 
             match fmt {
                 OutputFormat::Json | OutputFormat::Agent => {
@@ -3034,7 +3233,12 @@ async fn cmd_flow(root: &Path, salt: &str, args: FlowArgs, fmt: OutputFormat) ->
     }
 }
 
-async fn cmd_load(root: &Path, args: LoadArgs, fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_load(
+    root: &Path,
+    transport: &TransportFlags,
+    args: LoadArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root)?;
     let env_name = args.env.unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
@@ -3059,8 +3263,9 @@ async fn cmd_load(root: &Path, args: LoadArgs, fmt: OutputFormat) -> Result<Exit
         max_error_rate: args.max_error_rate,
     };
 
-    let wire = WireClient::new(WireClientConfig::default());
-    let report = match run_load_test(&req, env, &cfg, &wire).await {
+    let cli_wire = build_cli_wire(root, transport)?;
+    let wire = &cli_wire.client;
+    let report = match run_load_test(&req, env, &cfg, wire).await {
         Ok(rep) => rep,
         Err(LabError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
             emit_error(
@@ -3112,8 +3317,10 @@ async fn cmd_load(root: &Path, args: LoadArgs, fmt: OutputFormat) -> Result<Exit
     }
 
     Ok(if report.sla_passed {
+        cli_wire.persist_cookies()?;
         ExitCode::SUCCESS
     } else {
+        cli_wire.persist_cookies()?;
         ExitCode::from(1)
     })
 }
@@ -3121,6 +3328,7 @@ async fn cmd_load(root: &Path, args: LoadArgs, fmt: OutputFormat) -> Result<Exit
 async fn cmd_paginate(
     root: &Path,
     salt: &str,
+    transport: &TransportFlags,
     args: PaginateArgs,
     fmt: OutputFormat,
 ) -> Result<ExitCode> {
@@ -3146,7 +3354,8 @@ async fn cmd_paginate(
         ..PaginationConfig::default()
     };
 
-    let wire = WireClient::new(WireClientConfig::default());
+    let cli_wire = build_cli_wire(root, transport)?;
+    let wire = &cli_wire.client;
     let mask_cfg = load_mask_config(&ws);
     let engine = MaskEngine::new(
         salt,
@@ -3154,7 +3363,7 @@ async fn cmd_paginate(
         mask_cfg.date_shift_days.unwrap_or(30),
     );
     let report = match Box::pin(execute_paginated(
-        &req, env, &cfg, &wire, &engine, &mask_cfg, None,
+        &req, env, &cfg, wire, &engine, &mask_cfg, None,
     ))
     .await
     {
@@ -3204,6 +3413,7 @@ async fn cmd_paginate(
         }
     }
 
+    cli_wire.persist_cookies()?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -3369,12 +3579,14 @@ async fn cmd_ws(root: &Path, salt: &str, args: WsArgs, fmt: OutputFormat) -> Res
 async fn cmd_graphql(
     root: &Path,
     salt: &str,
+    transport: &TransportFlags,
     args: GraphqlArgs,
     fmt: OutputFormat,
 ) -> Result<ExitCode> {
     let (ws, env_name, mask_cfg, engine) = load_env_and_mask(root, salt, args.env)?;
     let env = ws.environment(Some(&env_name));
-    let wire = WireClient::new(WireClientConfig::default());
+    let cli_wire = build_cli_wire(root, transport)?;
+    let wire = &cli_wire.client;
 
     if args.introspect {
         let schema = match Box::pin(introspect_graphql(
@@ -3383,7 +3595,7 @@ async fn cmd_graphql(
             &[],
             &AuthConfig::default(),
             env,
-            &wire,
+            wire,
         ))
         .await
         {
@@ -3394,6 +3606,7 @@ async fn cmd_graphql(
             Err(other) => return Err(other.into()),
         };
 
+        cli_wire.persist_cookies()?;
         match fmt {
             OutputFormat::Json | OutputFormat::Agent => {
                 println!("{}", serde_json::to_string_pretty(&schema)?);
@@ -3455,7 +3668,7 @@ async fn cmd_graphql(
         Some(root),
         &gql_req,
         env,
-        &wire,
+        wire,
         &engine,
         &mask_cfg,
     ))
@@ -3467,6 +3680,7 @@ async fn cmd_graphql(
         }
         Err(other) => return Err(other.into()),
     };
+    cli_wire.persist_cookies()?;
 
     match fmt {
         OutputFormat::Json | OutputFormat::Agent => {
@@ -3764,7 +3978,12 @@ fn cmd_vault(root: &Path, args: VaultArgs, fmt: OutputFormat) -> Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_auth(root: &Path, args: AuthArgs, fmt: OutputFormat) -> Result<ExitCode> {
+async fn cmd_auth(
+    root: &Path,
+    transport: &TransportFlags,
+    args: AuthArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
     let ws = Workspace::load(root).ok();
     match args.action {
         AuthSubcommand::Status => {
@@ -3822,7 +4041,8 @@ async fn cmd_auth(root: &Path, args: AuthArgs, fmt: OutputFormat) -> Result<Exit
                 let name = env.as_deref().unwrap_or(w.config.default_env.as_str());
                 w.environment(Some(name))
             });
-            let wire = WireClient::new(WireClientConfig::default());
+            let cli_wire = build_cli_wire(root, transport)?;
+            let wire = &cli_wire.client;
             let params = OAuth2TokenParams {
                 token_url,
                 auth_url: None,
@@ -3835,10 +4055,11 @@ async fn cmd_auth(root: &Path, args: AuthArgs, fmt: OutputFormat) -> Result<Exit
                 use_pkce: true,
             };
             let meta = if refresh {
-                Box::pin(refresh_cached_token(root, &wire, env_spec, &params)).await?
+                Box::pin(refresh_cached_token(root, wire, env_spec, &params)).await?
             } else {
-                Box::pin(acquire_client_credentials(root, &wire, env_spec, &params)).await?
+                Box::pin(acquire_client_credentials(root, wire, env_spec, &params)).await?
             };
+            cli_wire.persist_cookies()?;
             match fmt {
                 OutputFormat::Json | OutputFormat::Agent => {
                     println!(
@@ -3890,9 +4111,11 @@ async fn cmd_auth(root: &Path, args: AuthArgs, fmt: OutputFormat) -> Result<Exit
                 "Open in browser to authenticate:\n  {}\nWaiting on {} (timeout {}s)...",
                 session.authorize_url, session.redirect_uri, timeout_secs
             );
-            let wire = WireClient::new(WireClientConfig::default());
+            let cli_wire = build_cli_wire(root, transport)?;
+            let wire = &cli_wire.client;
             let meta =
-                Box::pin(session.wait_for_callback(root, &wire, env_spec, timeout_secs)).await?;
+                Box::pin(session.wait_for_callback(root, wire, env_spec, timeout_secs)).await?;
+            cli_wire.persist_cookies()?;
             match fmt {
                 OutputFormat::Json | OutputFormat::Agent => {
                     println!(

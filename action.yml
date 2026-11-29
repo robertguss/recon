@@ -1,0 +1,228 @@
+name: 'Recon API Test & Drift Gate'
+description: 'Run zero-limit API test suites, CSV/JSONL data-driven assertions, OpenAPI 3.1 contract validation, and Three-Way SARIF 2.1.0 drift gates in GitHub Actions.'
+author: 'Robert Guss'
+
+branding:
+  icon: 'shield'
+  color: 'indigo'
+
+inputs:
+  version:
+    description: 'Recon release tag to download (e.g. v0.2.0 or latest).'
+    required: false
+    default: 'v0.2.0'
+  workspace:
+    description: 'Path to the Recon workspace directory containing `.recon.toml`.'
+    required: false
+    default: '.'
+  env:
+    description: 'Target environment name (e.g. local, staging, production).'
+    required: false
+    default: 'local'
+  mode:
+    description: 'Execution mode: test, drift, or both.'
+    required: false
+    default: 'test'
+  filter:
+    description: 'Optional request/collection substring filter passed to `recon test`.'
+    required: false
+    default: ''
+  data:
+    description: 'Optional CSV or JSONL dataset file for parameterized `recon test --data`.'
+    required: false
+    default: ''
+  openapi-spec:
+    description: 'Optional OpenAPI 3.0 / 3.1 YAML or JSON specification path.'
+    required: false
+    default: ''
+  junit:
+    description: 'Output path for assertion-rich JUnit XML test report.'
+    required: false
+    default: 'recon-junit.xml'
+  sarif:
+    description: 'Output path for SARIF 2.1.0 drift report.'
+    required: false
+    default: 'recon-drift.sarif'
+  fail-on-breaking:
+    description: 'Fail with exit code 1 when breaking drift findings are detected.'
+    required: false
+    default: 'true'
+  maskkeel-salt:
+    description: 'Deterministic salt used by Recon PII Airlock.'
+    required: false
+    default: 'recon-ci-salt'
+  github-token:
+    description: 'Optional GitHub token used to query latest release metadata without rate limits.'
+    required: false
+    default: '${{ github.token }}'
+
+outputs:
+  junit-path:
+    description: 'Generated JUnit XML report path (if test mode ran).'
+    value: ${{ steps.run.outputs.junit-path }}
+  sarif-path:
+    description: 'Generated SARIF 2.1.0 drift report path (if drift mode ran).'
+    value: ${{ steps.run.outputs.sarif-path }}
+  markdown-summary-path:
+    description: 'Generated Markdown step summary file path (if test mode ran).'
+    value: ${{ steps.run.outputs.markdown-summary-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Recon CLI
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        TAG="${INPUT_VERSION:-v0.2.0}"
+        if [ "${TAG}" = "latest" ]; then
+          AUTH_HEADER=()
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+          fi
+          TAG="$(curl -fsSL "${AUTH_HEADER[@]}" "https://api.github.com/repos/robertguss/recon/releases/latest" \
+            | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
+          if [ -z "${TAG}" ]; then
+            echo "::error::Failed to resolve latest Recon release tag from GitHub API."
+            exit 1
+          fi
+        fi
+
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)
+            TARGET="x86_64-unknown-linux-gnu"
+            ARCHIVE_EXT="tar.gz"
+            BIN_NAME="recon"
+            ;;
+          macOS:ARM64)
+            TARGET="aarch64-apple-darwin"
+            ARCHIVE_EXT="tar.gz"
+            BIN_NAME="recon"
+            ;;
+          macOS:X64)
+            TARGET="x86_64-apple-darwin"
+            ARCHIVE_EXT="tar.gz"
+            BIN_NAME="recon"
+            ;;
+          Windows:X64)
+            TARGET="x86_64-pc-windows-msvc"
+            ARCHIVE_EXT="zip"
+            BIN_NAME="recon.exe"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform ${RUNNER_OS}/${RUNNER_ARCH}."
+            exit 1
+            ;;
+        esac
+
+        ASSET="recon-${TAG}-${TARGET}.${ARCHIVE_EXT}"
+        BASE_URL="https://github.com/robertguss/recon/releases/download/${TAG}"
+        TMP_DIR="$(mktemp -d)"
+        cleanup() { rm -rf "${TMP_DIR}"; }
+        trap cleanup EXIT
+
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+        curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+
+        EXPECTED_SHA="$(grep -E "[[:space:]](\./)?${ASSET}$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1)"
+        if [ -z "${EXPECTED_SHA}" ]; then
+          echo "::error::Checksum entry for ${ASSET} missing in SHA256SUMS.txt."
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        else
+          ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+        fi
+
+        if [ "${EXPECTED_SHA}" != "${ACTUAL_SHA}" ]; then
+          echo "::error::SHA-256 verification failed for ${ASSET} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})."
+          exit 1
+        fi
+
+        BIN_DIR="${RUNNER_TEMP}/recon-bin"
+        mkdir -p "${BIN_DIR}"
+        if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
+          tar -C "${TMP_DIR}" -xzf "${TMP_DIR}/${ASSET}"
+        else
+          unzip -q "${TMP_DIR}/${ASSET}" -d "${TMP_DIR}"
+        fi
+
+        cp "${TMP_DIR}/${BIN_NAME}" "${BIN_DIR}/${BIN_NAME}"
+        chmod +x "${BIN_DIR}/${BIN_NAME}" || true
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run Recon
+      id: run
+      shell: bash
+      env:
+        INPUT_WORKSPACE: ${{ inputs.workspace }}
+        INPUT_ENV: ${{ inputs.env }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FILTER: ${{ inputs.filter }}
+        INPUT_DATA: ${{ inputs.data }}
+        INPUT_OPENAPI_SPEC: ${{ inputs.openapi-spec }}
+        INPUT_JUNIT: ${{ inputs.junit }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
+        MASKKEEL_SALT: ${{ inputs.maskkeel-salt }}
+      run: |
+        set -uo pipefail
+
+        MODE="${INPUT_MODE:-test}"
+        WS="${INPUT_WORKSPACE:-.}"
+        TEST_RC=0
+        DRIFT_RC=0
+
+        if [ "${MODE}" = "test" ] || [ "${MODE}" = "both" ]; then
+          SUMMARY_FILE="${RUNNER_TEMP}/recon-summary.md"
+          TEST_ARGS=(--workspace "${WS}" test --env "${INPUT_ENV:-local}")
+          if [ -n "${INPUT_JUNIT:-}" ]; then
+            TEST_ARGS+=(--junit "${INPUT_JUNIT}")
+            echo "junit-path=${INPUT_JUNIT}" >> "${GITHUB_OUTPUT}"
+          fi
+          TEST_ARGS+=(--markdown-summary "${SUMMARY_FILE}")
+          if [ -n "${INPUT_DATA:-}" ]; then
+            TEST_ARGS+=(--data "${INPUT_DATA}")
+          fi
+          if [ -n "${INPUT_OPENAPI_SPEC:-}" ]; then
+            TEST_ARGS+=(--openapi-spec "${INPUT_OPENAPI_SPEC}")
+          fi
+          if [ -n "${INPUT_FILTER:-}" ]; then
+            TEST_ARGS+=("${INPUT_FILTER}")
+          fi
+
+          recon "${TEST_ARGS[@]}"
+          TEST_RC=$?
+
+          if [ -f "${SUMMARY_FILE}" ]; then
+            cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+            echo "markdown-summary-path=${SUMMARY_FILE}" >> "${GITHUB_OUTPUT}"
+          fi
+        fi
+
+        if [ "${MODE}" = "drift" ] || [ "${MODE}" = "both" ]; then
+          DRIFT_ARGS=(--workspace "${WS}" drift)
+          if [ "${INPUT_FAIL_ON_BREAKING:-true}" = "true" ]; then
+            DRIFT_ARGS+=(--fail-on-breaking)
+          fi
+          if [ -n "${INPUT_SARIF:-}" ]; then
+            DRIFT_ARGS+=(--sarif "${INPUT_SARIF}")
+            echo "sarif-path=${INPUT_SARIF}" >> "${GITHUB_OUTPUT}"
+          fi
+
+          recon "${DRIFT_ARGS[@]}"
+          DRIFT_RC=$?
+        fi
+
+        if [ "${TEST_RC}" -ne 0 ]; then
+          exit "${TEST_RC}"
+        fi
+        if [ "${DRIFT_RC}" -ne 0 ]; then
+          exit "${DRIFT_RC}"
+        fi

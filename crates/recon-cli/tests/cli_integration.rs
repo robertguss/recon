@@ -675,3 +675,143 @@ paths:
     assert!(exported_oa.contains("3.1.0"));
     assert!(exported_oa.contains("CLI Exported"));
 }
+
+#[tokio::test]
+async fn cli_transport_flags_cookie_jar_proxy_and_network_json_work() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wiremock::matchers::header;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/set-cookie"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Set-Cookie", "cli_sid=abc99; Path=/")
+                .set_body_json(json!({ "ok": true })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/check-cookie"))
+        .and(header("cookie", "cli_sid=abc99"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "authed": true })))
+        .mount(&server)
+        .await;
+
+    // Lightweight inline HTTP proxy verifying `--proxy` + `--no-proxy` CLI flags end-to-end.
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = proxy_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req_head = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req_head.starts_with("GET http://proxy-target.invalid/ping HTTP/1.1"),
+                "unexpected proxy request: {req_head}"
+            );
+            let body = r#"{"proxied":true}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join(".recon.toml"), "name = \"TransportCLI\"\n").unwrap();
+    let jar_path = dir.path().join("state/cookies.json");
+    let bad_pem = dir.path().join("bad.pem");
+    std::fs::write(&bad_pem, "not-valid-pem").unwrap();
+
+    let set_url = format!("{}/set-cookie", server.uri());
+    let chk_url = format!("{}/check-cookie", server.uri());
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let d1 = dir.path().to_path_buf();
+    let jp1 = jar_path.clone();
+    let jp2 = jar_path.clone();
+    let bp = bad_pem.clone();
+    tokio::task::spawn_blocking(move || {
+        // 1. Capture cookie into --cookie-jar and send on second request.
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d1)
+            .args(["--cookie-jar"])
+            .arg(&jp1)
+            .args(["send", &set_url, "--format", "json"])
+            .assert()
+            .success();
+
+        let saved = std::fs::read_to_string(&jp1).unwrap();
+        assert!(saved.contains("cli_sid"));
+        assert!(saved.contains("abc99"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d1)
+            .args(["--cookie-jar"])
+            .arg(&jp2)
+            .args(["send", &chk_url, "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"status\": 200"));
+
+        // 2. Route through --proxy http://127.0.0.1:<port>.
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d1)
+            .args(["--proxy", &proxy_url, "--no-proxy", "other.local"])
+            .args([
+                "send",
+                "http://proxy-target.invalid/ping",
+                "--format",
+                "json",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("proxied"));
+
+        // 3. Invalid --ca-cert fails cleanly with exit code 2.
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d1)
+            .args(["--ca-cert"])
+            .arg(&bp)
+            .args(["send", &set_url, "--format", "json"])
+            .assert()
+            .code(2);
+
+        // 4. `.recon/network.json` is inherited by default, and bypassed via `--no-network-config`.
+        std::fs::create_dir_all(d1.join(".recon")).unwrap();
+        std::fs::write(
+            d1.join(".recon/network.json"),
+            json!({
+                "enable_cookies": true,
+                "ca_pem_path": bp.display().to_string()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d1)
+            .args(["send", &set_url, "--format", "json"])
+            .assert()
+            .code(2);
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d1)
+            .args(["--no-network-config", "send", &set_url, "--format", "json"])
+            .assert()
+            .success();
+    })
+    .await
+    .unwrap();
+
+    proxy_task.await.unwrap();
+}

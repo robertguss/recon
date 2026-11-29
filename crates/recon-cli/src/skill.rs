@@ -53,6 +53,7 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
    - Pure-Rust 50k-op capped Rhai hooks (`# @pre-script` & `# @post-script`): `env_get(k)` (plain config only; never secrets), `env_set(k, v)`, `req_set_header(k, v)`, `req_set_query(k, v)`, `expect(cond, label)`, `log(msg)`, `uuid()`, `sha256_hex(s)`, `res.status`, `res.json`, `res.headers`.
 14. **Transport Controls & Hot-Swappable Desktop Workspaces:**
    - `recon-wire` supports RFC 6265 Cookie Jar capture/injection, custom Root CA + mTLS client certs, HTTP/HTTPS `CONNECT` proxy + `no_proxy` bypass, and live UI/Desktop workspace switching (`recon ui` + Tauri v2 native folder picker).
+   - CLI transport flags (`recon send`, `twin`, `test`, `flow`, `load`, `paginate`, `graphql`, `capsule reproduce`, `watch`, `auth`): `--proxy`, `--no-proxy`, `--ca-cert`, `--client-cert`, `--client-key`, `--cookies`, `--cookie-jar <PATH>`, `--no-network-config` (auto-inherits `.recon/network.json` when present).
 
 ## Safety Contract
 

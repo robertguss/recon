@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Single-binary CLI for Recon: unlimited CI runner, semantic diffing, PII Airlock, MCP agent bridge, and embedded Linear-grade UI."
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/recon-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/recon-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [[bin]]
 name = "recon"

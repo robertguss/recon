@@ -46,6 +46,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Validate install.sh & action.yml
+        run: |
+          bash -n scripts/install.sh
+          ruby -ryaml -e 'YAML.load_file("action.yml")'
+
       - name: Check all targets
         run: cargo check --workspace --all-targets
 
