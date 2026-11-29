@@ -422,3 +422,170 @@ export interface TwinApiResponse {
     diff: SemanticDiff;
   };
 }
+
+export interface FlowSummary {
+  name: string;
+  description?: string | null;
+  file: string;
+  step_count: number;
+  waves: string[][];
+}
+
+export interface StepOutcome {
+  id: string;
+  request_name: string;
+  wave: number;
+  status?: number | null;
+  duration_ms: number;
+  passed: boolean;
+  skipped: boolean;
+  error?: string | null;
+  assertions: AssertionResult[];
+  extracted_vars: Record<string, string>;
+  run_id?: string | null;
+}
+
+export interface FlowRunReport {
+  flow_name: string;
+  env_name: string;
+  passed: boolean;
+  total_duration_ms: number;
+  waves: string[][];
+  steps: StepOutcome[];
+}
+
+export interface LoadConfig {
+  concurrency: number;
+  total_requests?: number | null;
+  duration_secs?: number | null;
+  target_rps?: number | null;
+  p99_budget_ms?: number | null;
+  max_error_rate?: number | null;
+}
+
+export interface LoadReport {
+  request_name: string;
+  env_name: string;
+  method: string;
+  url: string;
+  total_requests: number;
+  succeeded: number;
+  failed: number;
+  error_rate: number;
+  elapsed_secs: number;
+  achieved_rps: number;
+  min_ms: number;
+  mean_ms: number;
+  p50_ms: number;
+  p90_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  p999_ms: number;
+  max_ms: number;
+  status_counts: Record<string, number>;
+  sla_passed: boolean;
+  sla_failures: string[];
+  firewall_cleared: boolean;
+}
+
+export type PaginationStrategy =
+  | 'auto'
+  | 'link_header'
+  | 'cursor'
+  | 'page_number'
+  | 'offset_limit';
+
+export interface PaginationConfig {
+  strategy: PaginationStrategy;
+  max_pages: number;
+  per_page: number;
+  data_path?: string | null;
+  cursor_path?: string | null;
+  airlock: boolean;
+}
+
+export interface PaginationReport {
+  detected_strategy: PaginationStrategy;
+  pages_fetched: number;
+  records_total: number;
+  retries_429: number;
+  data_path?: string | null;
+  cursor_path?: string | null;
+  records_jsonl: string;
+  records: unknown[];
+  fetchkeel_manifest_toml: string;
+  airlocked: boolean;
+}
+
+export interface ChaosConfig {
+  latency_ms: number;
+  jitter_ms: number;
+  error_rate: number;
+  error_status: number;
+}
+
+export interface MockStats {
+  requests_served: number;
+  faults_injected: number;
+  unmatched_404: number;
+  routes_count: number;
+  airlock: boolean;
+}
+
+export interface MockPack {
+  schema_version: string;
+  workspace_name: string;
+  created_at: string;
+  airlocked: boolean;
+  entries: Array<{
+    method: string;
+    path: string;
+    status: number;
+    body: string;
+    airlocked: boolean;
+    source_run_id: string;
+    is_baseline: boolean;
+  }>;
+}
+
+export interface MockStatusResponse {
+  active: boolean;
+  url?: string | null;
+  config?: {
+    airlock: boolean;
+    chaos: ChaosConfig;
+  } | null;
+  stats?: MockStats | null;
+  pack?: MockPack | null;
+}
+
+export interface ShadowFinding {
+  timestamp: string;
+  method: string;
+  path: string;
+  primary_status: number;
+  candidate_status: number;
+  primary_ms: number;
+  candidate_ms: number;
+  diff: SemanticDiff;
+}
+
+export interface ShadowStats {
+  total_proxied: number;
+  mirrored_count: number;
+  regressions_count: number;
+  dropped_count: number;
+  candidate_errors: number;
+}
+
+export interface ShadowStatusResponse {
+  active: boolean;
+  url?: string | null;
+  config?: {
+    primary_url: string;
+    candidate_url: string;
+    mirror_mutations: boolean;
+  } | null;
+  stats?: ShadowStats | null;
+  findings: ShadowFinding[];
+}

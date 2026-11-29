@@ -213,4 +213,96 @@ Authorization: Bearer {{PROD_STRIPE_KEY}}
     })
     .await
     .unwrap();
+
+    // Phase 3 CLI E2E: mock export-pack (Zero-PII), load (pass + SLA fail exit 1), flow run, paginate --emit-fetchkeel
+    let mock_pack_path = dir.path().join("demo.mock.json");
+    let flow_path = dir.path().join("flows/smoke.flow.toml");
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(
+        &flow_path,
+        "name = \"CLI Flow\"\n[[steps]]\nid = \"students\"\nrequest = \"List Students\"\n[steps.extract]\nSID = \"$.student_id\"\n",
+    )
+    .unwrap();
+    let fetchkeel_out = dir.path().join("students.fetchkeel.toml");
+
+    let d6 = dir.path().to_path_buf();
+    let mp_clone = mock_pack_path.clone();
+    let fp_clone = fetchkeel_out.clone();
+    tokio::task::spawn_blocking(move || {
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d6)
+            .args(["mock", "--airlock", "--export-pack"])
+            .arg(&mp_clone)
+            .args(["--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("recon.mock/v1"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d6)
+            .args([
+                "load",
+                "List Students",
+                "-n",
+                "20",
+                "-c",
+                "4",
+                "--p99-budget-ms",
+                "5000",
+                "--format",
+                "json",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"sla_passed\": true"));
+
+        // Impossible p99 SLA budget triggers exit code 1
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d6)
+            .args([
+                "load",
+                "List Students",
+                "-n",
+                "5",
+                "-c",
+                "2",
+                "--p99-budget-ms",
+                "0.0001",
+                "--format",
+                "json",
+            ])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains("\"sla_passed\": false"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d6)
+            .args(["flow", "run", "flows/smoke.flow.toml", "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"passed\": true"));
+
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d6)
+            .args(["paginate", "List Students", "--airlock", "--emit-fetchkeel"])
+            .arg(&fp_clone)
+            .args(["--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"airlocked\": true"));
+    })
+    .await
+    .unwrap();
+
+    let exported_pack = std::fs::read_to_string(&mock_pack_path).unwrap();
+    assert!(!exported_pack.contains("ada.real@college.edu"));
+    assert!(!exported_pack.contains("123-45-6789"));
+    let fk_toml = std::fs::read_to_string(&fetchkeel_out).unwrap();
+    assert!(fk_toml.contains("[source]"));
+    assert!(fk_toml.contains("[[streams]]"));
 }

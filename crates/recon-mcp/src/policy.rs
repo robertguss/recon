@@ -70,6 +70,43 @@ impl AgentPolicyEvaluator {
             ),
         }
     }
+
+    /// Checks whether an AI agent acting over MCP is authorized to run a load test against `env_name` / `target_url`.
+    #[must_use]
+    pub fn evaluate_load(policy: &AgentPolicy, env_name: &str, target_url: &str) -> PolicyDecision {
+        let Ok(url) = Url::parse(target_url) else {
+            return PolicyDecision::Deny {
+                reason: format!("invalid URL `{target_url}`"),
+            };
+        };
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+
+        for blocked in &policy.blocked_hosts {
+            if host_matches(&host, blocked) {
+                return PolicyDecision::Deny {
+                    reason: format!("host `{host}` matches agent_policy.blocked_hosts `{blocked}`"),
+                };
+            }
+        }
+
+        let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
+        if is_loopback {
+            return PolicyDecision::Allow;
+        }
+        if policy
+            .allow_load_envs
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(env_name))
+        {
+            return PolicyDecision::Allow;
+        }
+
+        PolicyDecision::Deny {
+            reason: format!(
+                "Agent guardrail blocked load test against env `{env_name}` (`{host}`). Only loopback targets or envs explicitly listed in `agent_policy.allow_load_envs` permit load testing."
+            ),
+        }
+    }
 }
 
 fn host_matches(host: &str, pattern: &str) -> bool {

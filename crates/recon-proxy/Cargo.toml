@@ -1,0 +1,32 @@
+[package]
+name = "recon-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Freeze-to-Mock localhost server, Capture Reverse Proxy, Shadow Mirroring, and debounced code-save watch runner for Recon."
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+http.workspace = true
+notify.workspace = true
+recon-airlock.workspace = true
+recon-core.workspace = true
+recon-flight.workspace = true
+recon-scan.workspace = true
+recon-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

@@ -7,6 +7,7 @@ import type {
   RedirectHop,
   RequestSpec,
   RunRecord,
+  SecretViolation,
   SemanticDiff,
   ThreeWayDriftReport,
   TwinApiResponse,
@@ -16,11 +17,22 @@ import { AirlockView } from './AirlockView';
 import { CodeEditor } from './CodeEditor';
 import { DataTableView } from './DataTableView';
 import { DriftAndContractView } from './DriftAndContractView';
+import { LoadLabView } from './LoadLabView';
+import { PaginationView } from './PaginationView';
 import { SemanticDiffView } from './SemanticDiffView';
 import { TypeAndCodeGenView } from './TypeAndCodeGenView';
 import { WaterfallView } from './WaterfallView';
 
-export type ResponseTab = 'pretty' | 'table' | 'diff' | 'drift' | 'waterfall' | 'airlock' | 'types';
+export type ResponseTab =
+  | 'pretty'
+  | 'table'
+  | 'diff'
+  | 'drift'
+  | 'waterfall'
+  | 'airlock'
+  | 'load'
+  | 'paginate'
+  | 'types';
 
 interface ResponseInspectorProps {
   run: RunRecord | null;
@@ -41,6 +53,7 @@ interface ResponseInspectorProps {
   onOpenCapsule: () => void;
   onToggleBaseline: (runId: string, flag: boolean) => void;
   onIgnoreVolatile: (pattern: string) => void;
+  onFirewallBlocked: (violations: SecretViolation[]) => void;
 }
 
 export function ResponseInspector({
@@ -62,6 +75,7 @@ export function ResponseInspector({
   onOpenCapsule,
   onToggleBaseline,
   onIgnoreVolatile,
+  onFirewallBlocked,
 }: ResponseInspectorProps) {
   const [jsonPathExpr, setJsonPathExpr] = useState('');
   const [filteredBody, setFilteredBody] = useState<string | null>(null);
@@ -100,7 +114,13 @@ export function ResponseInspector({
     };
   }, [jsonPathExpr, visibleBodyRaw]);
 
-  if (!run && !twinResult && activeTab !== 'drift') {
+  if (
+    !run &&
+    !twinResult &&
+    activeTab !== 'drift' &&
+    activeTab !== 'load' &&
+    activeTab !== 'paginate'
+  ) {
     return (
       <section
         className="flex h-full flex-col items-center justify-center p-8 text-center"
@@ -294,6 +314,8 @@ export function ResponseInspector({
             ['drift', driftTotal > 0 ? `Drift & ODCS (${driftTotal})` : 'Drift & ODCS'],
             ['waterfall', 'Waterfall'],
             ['airlock', 'AI Airlock'],
+            ['load', 'Load Lab'],
+            ['paginate', 'Paginate'],
             ['types', 'Types & Code'],
           ] as [ResponseTab, string][]
         ).map(([id, label]) => {
@@ -349,6 +371,20 @@ export function ResponseInspector({
           ) : null
         )}
         {activeTab === 'airlock' && airlock && <AirlockView airlock={airlock} />}
+        {activeTab === 'load' && (
+          <LoadLabView
+            request={request}
+            activeEnv={activeEnv}
+            onFirewallBlocked={onFirewallBlocked}
+          />
+        )}
+        {activeTab === 'paginate' && (
+          <PaginationView
+            request={request}
+            activeEnv={activeEnv}
+            onFirewallBlocked={onFirewallBlocked}
+          />
+        )}
         {activeTab === 'types' && (
           <TypeAndCodeGenView
             responseJson={visibleBodyRaw}

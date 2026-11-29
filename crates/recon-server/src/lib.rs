@@ -12,6 +12,7 @@ use axum::routing::{delete, get, post};
 use recon_airlock::{MaskConfig, MaskEngine};
 use recon_core::Workspace;
 use recon_flight::{FlightQuery, FlightStore};
+use recon_proxy::{RunningMockServer, RunningShadowProxy};
 use recon_scan::ScanReport;
 use recon_wire::{WireClient, WireClientConfig};
 use rust_embed::Embed;
@@ -49,6 +50,10 @@ pub struct ServerState {
     pub events_tx: broadcast::Sender<LiveEvent>,
     /// Cached repository route & DTO scan report.
     pub last_scan: Arc<RwLock<Option<ScanReport>>>,
+    /// Optional running localhost Freeze-to-Mock handle.
+    pub mock_handle: Arc<tokio::sync::Mutex<Option<RunningMockServer>>>,
+    /// Optional running Shadow Mirror handle.
+    pub shadow_handle: Arc<tokio::sync::Mutex<Option<RunningShadowProxy>>>,
     /// Bound socket address.
     listen_addr: Arc<SocketAddr>,
 }
@@ -116,6 +121,8 @@ pub async fn start_server(
         session_token: session_token.clone(),
         events_tx: events_tx.clone(),
         last_scan: Arc::new(RwLock::new(None)),
+        mock_handle: Arc::new(tokio::sync::Mutex::new(None)),
+        shadow_handle: Arc::new(tokio::sync::Mutex::new(None)),
         listen_addr: Arc::new(actual_addr),
     };
 
@@ -218,7 +225,25 @@ pub fn build_router(state: ServerState) -> Router {
             "/api/v1/capsules/reproduce",
             post(routes::reproduce_capsule_handler),
         )
+        .route("/api/v1/flows", get(routes::list_flows_handler))
+        .route("/api/v1/flows/run", post(routes::run_flow_handler))
+        .route("/api/v1/load/run", post(routes::run_load_handler))
+        .route("/api/v1/paginate/run", post(routes::run_paginate_handler))
+        .route("/api/v1/mock/status", get(routes::mock_status_handler))
+        .route("/api/v1/mock/start", post(routes::mock_start_handler))
+        .route("/api/v1/mock/stop", post(routes::mock_stop_handler))
+        .route("/api/v1/mock/export", post(routes::mock_export_handler))
+        .route(
+            "/api/v1/shadow/findings",
+            get(routes::shadow_findings_handler),
+        )
+        .route("/api/v1/shadow/start", post(routes::shadow_start_handler))
+        .route("/api/v1/shadow/stop", post(routes::shadow_stop_handler))
         .route("/_sandbox/{env}/v1/students", get(routes::sandbox_students))
+        .route(
+            "/_sandbox/{env}/v1/students-paged",
+            get(routes::sandbox_students_paged),
+        )
         .route(
             "/_sandbox/local/v1/enrollments",
             post(routes::sandbox_create_enrollment),

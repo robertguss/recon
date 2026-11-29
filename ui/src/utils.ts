@@ -224,3 +224,25 @@ export function formatEditorUri(
     .replace('{path}', absPath)
     .replace('{line}', line || '1');
 }
+
+export function formatLatencyMs(ms: number): string {
+  if (!Number.isFinite(ms)) return '0.00 ms';
+  if (ms < 1) return `${ms.toFixed(2)} ms`;
+  if (ms < 100) return `${ms.toFixed(1)} ms`;
+  return `${Math.round(ms)} ms`;
+}
+
+export function strategyLabel(strategy: string): string {
+  switch (strategy) {
+    case 'link_header':
+      return 'RFC 5988 Link Header';
+    case 'cursor':
+      return 'Cursor Token';
+    case 'page_number':
+      return 'Page Number';
+    case 'offset_limit':
+      return 'Offset / Limit';
+    default:
+      return 'Auto-Detected';
+  }
+}

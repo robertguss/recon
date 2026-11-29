@@ -1,4 +1,4 @@
-import { Eye, EyeOff, Import, Moon, Search, ShieldCheck, Sun } from 'lucide-react';
+import { Eye, EyeOff, GitMerge, Import, Moon, Radio, Search, ShieldCheck, Sun } from 'lucide-react';
 
 interface TopBarProps {
   workspaceName: string;
@@ -12,6 +12,9 @@ interface TopBarProps {
   onToggleTheme: () => void;
   onOpenCommandPalette: () => void;
   onOpenImport: () => void;
+  onOpenFlows: () => void;
+  onOpenStudio: () => void;
+  studioActive: boolean;
 }
 
 export function TopBar({
@@ -26,6 +29,9 @@ export function TopBar({
   onToggleTheme,
   onOpenCommandPalette,
   onOpenImport,
+  onOpenFlows,
+  onOpenStudio,
+  studioActive,
 }: TopBarProps) {
   return (
     <header
@@ -96,6 +102,42 @@ export function TopBar({
           {demoBlur ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
           <span>{demoBlur ? 'Demo Mask: ON' : 'Demo Mask'}</span>
           <span className="kbd">P</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenFlows}
+          className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+          style={{
+            background: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-secondary)',
+          }}
+          title="Declarative Multi-Step DAG Workflows (flows/*.flow.toml)"
+        >
+          <GitMerge className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Flows</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenStudio}
+          className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+          style={{
+            background: studioActive ? 'var(--airlock-soft)' : 'var(--bg-surface)',
+            borderColor: studioActive ? 'var(--airlock)' : 'var(--border-subtle)',
+            color: studioActive ? 'var(--airlock)' : 'var(--text-secondary)',
+          }}
+          title="Freeze-to-Mock (Zero-PII + Chaos) & Shadow Mirror Studio"
+        >
+          <Radio className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Studio</span>
+          {studioActive && (
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ background: 'var(--success)' }}
+            />
+          )}
         </button>
 
         <button

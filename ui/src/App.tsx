@@ -3,8 +3,10 @@ import { FirewallBlockedError, connectLiveEvents, reconApi } from './api/client'
 import { CapsuleModal } from './components/CapsuleModal';
 import { CommandPalette, type PaletteAction } from './components/CommandPalette';
 import { FirewallAlertModal } from './components/FirewallAlertModal';
+import { FlowRunnerModal } from './components/FlowRunnerModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { ImportModal } from './components/ImportModal';
+import { ProxyControlModal } from './components/ProxyControlModal';
 import { RequestComposer } from './components/RequestComposer';
 import { ResponseInspector, type ResponseTab } from './components/ResponseInspector';
 import { Sidebar } from './components/Sidebar';
@@ -68,6 +70,10 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [capsuleOpen, setCapsuleOpen] = useState(false);
+  const [flowOpen, setFlowOpen] = useState(false);
+  const [proxyOpen, setProxyOpen] = useState(false);
+  const [mockActive, setMockActive] = useState(false);
+  const [shadowActive, setShadowActive] = useState(false);
   const [firewallViolations, setFirewallViolations] = useState<SecretViolation[] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [codeRoutes, setCodeRoutes] = useState<DiscoveredRoute[]>([]);
@@ -368,6 +374,10 @@ export function App() {
     { id: 'sync', label: 'Sync Code Routes to .http (# @handler)', run: () => void handleScanRepo(true) },
     { id: 'drift-radar', label: 'Open Three-Way Drift & ODCS Radar', run: () => setRespTab('drift') },
     { id: 'capsule', label: 'Export / Reproduce Zero-PII Bug Capsule', run: () => setCapsuleOpen(true) },
+    { id: 'flow-dag', label: 'Run Workflow DAG (flows/*.flow.toml)', run: () => setFlowOpen(true) },
+    { id: 'load-lab', label: 'Run Micro-Load Benchmark (HdrHistogram)', run: () => setRespTab('load') },
+    { id: 'paginate-exp', label: 'Explore Pagination & Export fetchkeel', run: () => setRespTab('paginate') },
+    { id: 'proxy-studio', label: 'Open Freeze-to-Mock & Shadow Studio', run: () => setProxyOpen(true) },
     { id: 'blur', label: 'Toggle Screen-Share PII Demo Mask', hint: 'P', run: () => setDemoBlur((v) => !v) },
     { id: 'diff', label: 'Open Semantic Diff View', hint: 'D', run: () => setRespTab('diff') },
     { id: 'airlock', label: 'Inspect AI Airlock & Zero-PII Receipt', run: () => setRespTab('airlock') },
@@ -402,6 +412,9 @@ export function App() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         onOpenCommandPalette={() => setPaletteOpen(true)}
         onOpenImport={() => setImportOpen(true)}
+        onOpenFlows={() => setFlowOpen(true)}
+        onOpenStudio={() => setProxyOpen(true)}
+        studioActive={mockActive || shadowActive}
       />
 
       <div className="flex flex-1 min-h-0">
@@ -467,6 +480,7 @@ export function App() {
                 await handleTwin(twinResult.env_b);
               }
             }}
+            onFirewallBlocked={setFirewallViolations}
           />
         </main>
       </div>
@@ -503,6 +517,20 @@ export function App() {
         open={capsuleOpen}
         activeRun={activeRun}
         onClose={() => setCapsuleOpen(false)}
+      />
+      <FlowRunnerModal
+        open={flowOpen}
+        activeEnv={activeEnv}
+        onClose={() => setFlowOpen(false)}
+      />
+      <ProxyControlModal
+        open={proxyOpen}
+        sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
+        onStatusChange={(m, s) => {
+          setMockActive(m);
+          setShadowActive(s);
+        }}
+        onClose={() => setProxyOpen(false)}
       />
       <FirewallAlertModal
         violations={firewallViolations}

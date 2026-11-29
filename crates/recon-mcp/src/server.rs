@@ -10,6 +10,11 @@ use recon_contracts::{
 use recon_core::diff::compute_semantic_diff;
 use recon_core::{HeaderEntry, HttpMethod, RequestSpec, ResponseSnapshot, Workspace, template};
 use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
+use recon_lab::{
+    LoadConfig, PaginationConfig, PaginationStrategy, StepPolicyHook, discover_flows, execute_flow,
+    execute_paginated, load_flow, run_load_test,
+};
+use recon_proxy::build_mock_pack_from_flight;
 use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::{Value, json};
@@ -715,7 +720,231 @@ async fn call_tool(
                 "markdown": markdown,
             }))
         }
+        "recon_run_flow" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let flow_arg = args
+                .get("flow_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing required parameter `flow_path`".to_string())?;
+
+            let candidate = PathBuf::from(flow_arg);
+            let spec = if candidate.is_absolute() && candidate.is_file() {
+                load_flow(&candidate).map_err(|e| e.to_string())?
+            } else {
+                let rel = ctx.workspace_root.join(&candidate);
+                if rel.is_file() {
+                    load_flow(&rel).map_err(|e| e.to_string())?
+                } else {
+                    let found = discover_flows(&ctx.workspace_root)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|(p, s)| {
+                            s.name.eq_ignore_ascii_case(flow_arg)
+                                || p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n == flow_arg)
+                        })
+                        .ok_or_else(|| format!("workflow `{flow_arg}` not found"))?;
+                    found.1
+                }
+            };
+
+            let policy = ws.config.agent_policy.clone();
+            let policy_hook: StepPolicyHook = Arc::new(move |method, env, url| {
+                match AgentPolicyEvaluator::evaluate(&policy, method, env, url) {
+                    PolicyDecision::Allow => Ok(()),
+                    PolicyDecision::Deny { reason } => Err(reason),
+                }
+            });
+
+            let report = Box::pin(execute_flow(
+                &spec,
+                &ws,
+                &env_name,
+                ActorKind::Agent,
+                &ctx.wire,
+                Some(&ctx.flight),
+                &ctx.mask_engine,
+                &ctx.mask_config,
+                Some(policy_hook),
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+
+            Ok(json!({ "report": report }))
+        }
+        "recon_load_test" => {
+            const MAX_AGENT_REQUESTS: usize = 500;
+            const MAX_AGENT_CONCURRENCY: usize = 25;
+
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let env = ws.environment(Some(&env_name));
+
+            let req_spec = resolve_mcp_target_request(&ws, &args)?;
+            let total_requests = args
+                .get("total_requests")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            let concurrency = args
+                .get("concurrency")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5) as usize;
+
+            if total_requests == 0 || total_requests > MAX_AGENT_REQUESTS {
+                return Err(format!(
+                    "E_AGENT_POLICY_DENIED: MCP recon_load_test caps total_requests at 1..={MAX_AGENT_REQUESTS} (requested {total_requests}); use CLI `recon load` for unbounded suites."
+                ));
+            }
+            if concurrency == 0 || concurrency > MAX_AGENT_CONCURRENCY {
+                return Err(format!(
+                    "E_AGENT_POLICY_DENIED: MCP recon_load_test caps concurrency at 1..={MAX_AGENT_CONCURRENCY} (requested {concurrency})."
+                ));
+            }
+
+            let (resolved, _) =
+                template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
+            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
+                &ws.config.agent_policy,
+                &resolved.method,
+                &env_name,
+                &resolved.url,
+            ) {
+                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+            }
+            if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate_load(
+                &ws.config.agent_policy,
+                &env_name,
+                &resolved.url,
+            ) {
+                return Err(format!("E_AGENT_POLICY_DENIED: {reason}"));
+            }
+
+            let cfg = LoadConfig {
+                concurrency,
+                total_requests: Some(total_requests),
+                duration_secs: None,
+                target_rps: None,
+                p99_budget_ms: args.get("p99_budget_ms").and_then(|v| v.as_f64()),
+                max_error_rate: args.get("max_error_rate").and_then(|v| v.as_f64()),
+            };
+            let report = Box::pin(run_load_test(&req_spec, env, &cfg, &ctx.wire))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "report": report }))
+        }
+        "recon_paginate" => {
+            const MAX_AGENT_PAGES: usize = 20;
+
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let env_name = args
+                .get("env")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ws.config.default_env)
+                .to_string();
+            let env = ws.environment(Some(&env_name));
+
+            let req_spec = resolve_mcp_target_request(&ws, &args)?;
+            let strategy = args
+                .get("strategy")
+                .and_then(|v| v.as_str())
+                .map(PaginationStrategy::parse)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(PaginationStrategy::Auto);
+            let max_pages = (args.get("max_pages").and_then(|v| v.as_u64()).unwrap_or(5) as usize)
+                .clamp(1, MAX_AGENT_PAGES);
+            let per_page = (args.get("per_page").and_then(|v| v.as_u64()).unwrap_or(25) as usize)
+                .clamp(1, 100);
+
+            let policy = ws.config.agent_policy.clone();
+            let env_label = env_name.clone();
+            let policy_hook: StepPolicyHook = Arc::new(move |method, _env, url| {
+                match AgentPolicyEvaluator::evaluate(&policy, method, &env_label, url) {
+                    PolicyDecision::Allow => Ok(()),
+                    PolicyDecision::Deny { reason } => Err(reason),
+                }
+            });
+
+            let pag_cfg = PaginationConfig {
+                strategy,
+                max_pages,
+                per_page,
+                data_path: args
+                    .get("data_path")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                cursor_path: args
+                    .get("cursor_path")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                airlock: true,
+                ..PaginationConfig::default()
+            };
+
+            let report = Box::pin(execute_paginated(
+                &req_spec,
+                env,
+                &pag_cfg,
+                &ctx.wire,
+                &ctx.mask_engine,
+                &ctx.mask_config,
+                Some(policy_hook),
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+
+            Ok(json!({ "report": report }))
+        }
+        "recon_mock_export" => {
+            let ws = Workspace::load(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let pack = build_mock_pack_from_flight(
+                &ctx.flight,
+                &ws.config.name,
+                &ctx.mask_engine,
+                &ctx.mask_config,
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(json!({ "pack": pack }))
+        }
         _ => Err(format!("Unknown tool `{name}`")),
+    }
+}
+
+fn resolve_mcp_target_request(
+    ws: &Workspace,
+    args: &Value,
+) -> std::result::Result<RequestSpec, String> {
+    if let Some(req_id) = args.get("request").and_then(|v| v.as_str()) {
+        ws.find_request(req_id)
+            .cloned()
+            .ok_or_else(|| format!("request `{req_id}` not found"))
+    } else if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+        let method = args
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(HttpMethod::from_token)
+            .unwrap_or(HttpMethod::Get);
+        Ok(RequestSpec {
+            id: "mcp-adhoc".to_string(),
+            name: format!("{} {url}", method.as_str()),
+            method,
+            url: url.to_string(),
+            ..RequestSpec::default()
+        })
+    } else {
+        Err("provide either `request` (saved id/name) or `url`".to_string())
     }
 }
 
@@ -888,6 +1117,60 @@ fn tool_definitions() -> Value {
                     "run_id": { "type": "string" },
                     "markdown": { "type": "boolean", "default": true }
                 }
+            }
+        },
+        {
+            "name": "recon_run_flow",
+            "description": "Execute a multi-step flows/*.flow.toml DAG workflow with parallel wave fan-out, extracted secret firewall propagation, and Flight Recorder logging.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["flow_path"],
+                "properties": {
+                    "flow_path": { "type": "string" },
+                    "env": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "recon_load_test",
+            "description": "Run an HdrHistogram micro-load SLA benchmark against loopback or allow_load_envs targets (capped at 500 requests / 25 concurrency for AI safety).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": { "type": "string" },
+                    "url": { "type": "string" },
+                    "method": { "type": "string" },
+                    "env": { "type": "string" },
+                    "total_requests": { "type": "integer", "default": 50 },
+                    "concurrency": { "type": "integer", "default": 5 },
+                    "p99_budget_ms": { "type": "number" },
+                    "max_error_rate": { "type": "number" }
+                }
+            }
+        },
+        {
+            "name": "recon_paginate",
+            "description": "Auto-detect Link headers, cursors, page numbers, or offsets across up to 20 pages behind the maskkeel PII Airlock and synthesize a secret-free fetchkeel.toml manifest.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": { "type": "string" },
+                    "url": { "type": "string" },
+                    "env": { "type": "string" },
+                    "strategy": { "type": "string", "default": "auto" },
+                    "max_pages": { "type": "integer", "default": 5 },
+                    "per_page": { "type": "integer", "default": 25 },
+                    "data_path": { "type": "string" },
+                    "cursor_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "recon_mock_export",
+            "description": "Export a Zero-PII Freeze-to-Mock snapshot (.recon-mock.json format) from pinned baselines and recent Flight Recorder runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         }
     ])

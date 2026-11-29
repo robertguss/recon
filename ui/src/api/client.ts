@@ -3,7 +3,16 @@ import type {
   BugCapsule,
   CapsuleReplayResult,
   CapsuleVerification,
+  ChaosConfig,
   ContractCheckReport,
+  FlowRunReport,
+  FlowSummary,
+  LoadConfig,
+  LoadReport,
+  MockPack,
+  MockStatusResponse,
+  PaginationConfig,
+  PaginationReport,
   RequestSpec,
   RunRecord,
   RunSummary,
@@ -11,6 +20,7 @@ import type {
   SecretViolation,
   SemanticDiff,
   SendResult,
+  ShadowStatusResponse,
   SyncSummary,
   ThreeWayDriftReport,
   TwinApiResponse,
@@ -205,6 +215,64 @@ export const reconApi = {
     apiFetch<{ replay: CapsuleReplayResult }>('/api/v1/capsules/reproduce', {
       method: 'POST',
       body: JSON.stringify({ capsule, base_url: baseUrl || undefined }),
+    }),
+
+  listFlows: () => apiFetch<{ flows: FlowSummary[] }>('/api/v1/flows'),
+
+  runFlow: (flowPath: string, env?: string) =>
+    apiFetch<{ report: FlowRunReport }>('/api/v1/flows/run', {
+      method: 'POST',
+      body: JSON.stringify({ flow_path: flowPath, env }),
+    }),
+
+  runLoad: (request: RequestSpec, env: string, config: LoadConfig) =>
+    apiFetch<{ report: LoadReport }>('/api/v1/load/run', {
+      method: 'POST',
+      body: JSON.stringify({ request, env, config }),
+    }),
+
+  runPaginate: (request: RequestSpec, env: string, config: PaginationConfig) =>
+    apiFetch<{ report: PaginationReport }>('/api/v1/paginate/run', {
+      method: 'POST',
+      body: JSON.stringify({ request, env, config }),
+    }),
+
+  mockStatus: () => apiFetch<MockStatusResponse>('/api/v1/mock/status'),
+
+  mockStart: (airlock: boolean, chaos: ChaosConfig, port?: number) =>
+    apiFetch<MockStatusResponse>('/api/v1/mock/start', {
+      method: 'POST',
+      body: JSON.stringify({ airlock, chaos, port }),
+    }),
+
+  mockStop: () =>
+    apiFetch<{ stopped: boolean; active: boolean }>('/api/v1/mock/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  mockExport: (airlock = true) =>
+    apiFetch<{ pack: MockPack }>('/api/v1/mock/export', {
+      method: 'POST',
+      body: JSON.stringify({ airlock }),
+    }),
+
+  shadowFindings: () => apiFetch<ShadowStatusResponse>('/api/v1/shadow/findings'),
+
+  shadowStart: (primaryUrl: string, candidateUrl: string, mirrorMutations = false) =>
+    apiFetch<ShadowStatusResponse>('/api/v1/shadow/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        primary_url: primaryUrl,
+        candidate_url: candidateUrl,
+        mirror_mutations: mirrorMutations,
+      }),
+    }),
+
+  shadowStop: () =>
+    apiFetch<{ stopped: boolean; active: boolean }>('/api/v1/shadow/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
 };
 

@@ -4,9 +4,11 @@ import {
   findMatchingCodeRoute,
   formatBytes,
   formatEditorUri,
+  formatLatencyMs,
   getBodyText,
   looksLikeCurl,
   normalizeRoutePath,
+  strategyLabel,
   toCsv,
   toJsonl,
 } from './utils';
@@ -77,5 +79,13 @@ describe('Recon UI utilities', () => {
       ]
     );
     expect(matched?.framework).toBe('arvo');
+  });
+
+  it('formats load latencies and pagination labels cleanly', () => {
+    expect(formatLatencyMs(0.42)).toBe('0.42 ms');
+    expect(formatLatencyMs(24.36)).toBe('24.4 ms');
+    expect(formatLatencyMs(251.8)).toBe('252 ms');
+    expect(strategyLabel('link_header')).toBe('RFC 5988 Link Header');
+    expect(strategyLabel('cursor')).toBe('Cursor Token');
   });
 });

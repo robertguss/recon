@@ -7,6 +7,8 @@ members = [
     "crates/recon-flight",
     "crates/recon-scan",
     "crates/recon-contracts",
+    "crates/recon-proxy",
+    "crates/recon-lab",
     "crates/recon-mcp",
     "crates/recon-server",
     "crates/recon-cli",
@@ -26,6 +28,8 @@ recon-wire = { path = "crates/recon-wire" }
 recon-flight = { path = "crates/recon-flight" }
 recon-scan = { path = "crates/recon-scan" }
 recon-contracts = { path = "crates/recon-contracts" }
+recon-proxy = { path = "crates/recon-proxy" }
+recon-lab = { path = "crates/recon-lab" }
 recon-mcp = { path = "crates/recon-mcp" }
 recon-server = { path = "crates/recon-server" }
 
@@ -70,6 +74,8 @@ tree-sitter-rust = "0.24"
 tree-sitter-go = "0.25"
 tree-sitter-elixir = "0.3"
 tree-sitter-ruby = "0.23"
+notify = "8"
+hdrhistogram = "7"
 
 wiremock = "0.6"
 assert_cmd = "2.2"

@@ -456,6 +456,9 @@ pub struct AgentPolicy {
     /// Named non-local environments explicitly permitted to accept mutating agent calls.
     #[serde(default)]
     pub allow_mutating_envs: Vec<String>,
+    /// Named non-local environments explicitly permitted to accept AI-initiated load tests.
+    #[serde(default)]
+    pub allow_load_envs: Vec<String>,
     /// Hosts or wildcards never callable by an AI agent (even for GET).
     #[serde(default)]
     pub blocked_hosts: Vec<String>,
@@ -467,6 +470,7 @@ impl Default for AgentPolicy {
             allow_read_only: true,
             allow_local_mutations: true,
             allow_mutating_envs: Vec::new(),
+            allow_load_envs: Vec::new(),
             blocked_hosts: Vec::new(),
         }
     }

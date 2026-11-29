@@ -262,5 +262,244 @@ async fn server_enforces_csrf_firewall_and_runs_sandbox_twin() {
     assert_eq!(cap_val["verification"]["valid"], true);
     assert!(!r_cap.body_text.contains("westminster.edu"));
 
+    // 6. Phase 3 endpoints: /flows, /flows/run, /load/run, /paginate/run, /mock/*, /shadow/*
+    std::fs::create_dir_all(dir.path().join("collections")).unwrap();
+    std::fs::write(
+        dir.path().join("collections/demo.http"),
+        "### List Students\n# @name List Students\nGET {{base_url}}/v1/students\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(
+        dir.path().join("flows/smoke.flow.toml"),
+        "name = \"Smoke Flow\"\n[[steps]]\nid = \"list\"\nrequest = \"List Students\"\n[steps.extract]\nREQ_ID = \"$.request_id\"\n",
+    )
+    .unwrap();
+
+    // GET /api/v1/flows
+    let flows_req = RequestSpec {
+        id: "api-flows".to_string(),
+        name: "List Flows".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{base}/api/v1/flows"),
+        ..RequestSpec::default()
+    };
+    let (rfl, tfl) = recon_core::template::resolve_request(&flows_req, None, None).unwrap();
+    let fl_res = client
+        .send(recon_airlock::inspect_outbound(rfl, tfl).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(fl_res.status, 200);
+    let fl_json: Value = serde_json::from_str(&fl_res.body_text).unwrap();
+    assert_eq!(fl_json["flows"].as_array().unwrap().len(), 1);
+
+    // POST /api/v1/flows/run
+    let run_flow_req = RequestSpec {
+        id: "api-flow-run".to_string(),
+        name: "Run Flow".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/flows/run"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({ "flow_path": "flows/smoke.flow.toml", "env": "local" }).to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rfr, tfr) = recon_core::template::resolve_request(&run_flow_req, None, None).unwrap();
+    let fr_res = client
+        .send(recon_airlock::inspect_outbound(rfr, tfr).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(fr_res.status, 200);
+    let fr_json: Value = serde_json::from_str(&fr_res.body_text).unwrap();
+    assert_eq!(fr_json["report"]["passed"], true);
+
+    // POST /api/v1/load/run
+    let load_req = RequestSpec {
+        id: "api-load".to_string(),
+        name: "Run Load".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/load/run"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "request": sample_req,
+                "env": "local",
+                "config": { "concurrency": 4, "total_requests": 12 }
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rld, tld) = recon_core::template::resolve_request(&load_req, None, None).unwrap();
+    let ld_res = client
+        .send(recon_airlock::inspect_outbound(rld, tld).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ld_res.status, 200);
+    let ld_json: Value = serde_json::from_str(&ld_res.body_text).unwrap();
+    assert_eq!(ld_json["report"]["total_requests"], 12);
+
+    // POST /api/v1/paginate/run against /_sandbox/local/v1/students-paged
+    let paged_target = RequestSpec {
+        id: "paged-students".to_string(),
+        name: "Paged Students".to_string(),
+        method: HttpMethod::Get,
+        url: "{{base_url}}/v1/students-paged".to_string(),
+        ..RequestSpec::default()
+    };
+    let pag_req = RequestSpec {
+        id: "api-pag".to_string(),
+        name: "Paginate".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/paginate/run"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "request": paged_target,
+                "env": "local",
+                "config": { "strategy": "auto", "max_pages": 5, "per_page": 2, "airlock": true }
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rpg, tpg) = recon_core::template::resolve_request(&pag_req, None, None).unwrap();
+    let pg_res = client
+        .send(recon_airlock::inspect_outbound(rpg, tpg).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(pg_res.status, 200);
+    let pg_json: Value = serde_json::from_str(&pg_res.body_text).unwrap();
+    assert_eq!(pg_json["report"]["pages_fetched"], 3);
+    assert_eq!(pg_json["report"]["records_total"], 6);
+    assert!(!pg_res.body_text.contains("westminster.edu"));
+
+    // /api/v1/mock/start -> /status -> /export -> /stop
+    let mock_start = RequestSpec {
+        id: "api-mock-start".to_string(),
+        name: "Mock Start".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/mock/start"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(json!({ "airlock": true }).to_string()),
+        ..RequestSpec::default()
+    };
+    let (rms, tms) = recon_core::template::resolve_request(&mock_start, None, None).unwrap();
+    let ms_res = client
+        .send(recon_airlock::inspect_outbound(rms, tms).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ms_res.status, 200);
+    let ms_json: Value = serde_json::from_str(&ms_res.body_text).unwrap();
+    assert_eq!(ms_json["active"], true);
+
+    let mock_stop = RequestSpec {
+        id: "api-mock-stop".to_string(),
+        name: "Mock Stop".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/mock/stop"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        ..RequestSpec::default()
+    };
+    let (rmx, tmx) = recon_core::template::resolve_request(&mock_stop, None, None).unwrap();
+    let mx_res = client
+        .send(recon_airlock::inspect_outbound(rmx, tmx).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(mx_res.status, 200);
+
+    // /api/v1/shadow/start -> /findings -> /stop
+    let shadow_start = RequestSpec {
+        id: "api-shad-start".to_string(),
+        name: "Shadow Start".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/shadow/start"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "primary_url": format!("{base}/_sandbox/local"),
+                "candidate_url": format!("{base}/_sandbox/staging")
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rss, tss) = recon_core::template::resolve_request(&shadow_start, None, None).unwrap();
+    let ss_res = client
+        .send(recon_airlock::inspect_outbound(rss, tss).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(ss_res.status, 200);
+    let ss_json: Value = serde_json::from_str(&ss_res.body_text).unwrap();
+    assert_eq!(ss_json["active"], true);
+    let shadow_url = ss_json["url"].as_str().unwrap().to_string();
+
+    let shad_hit = RequestSpec {
+        id: "shad-hit".to_string(),
+        name: "Shadow Hit".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{shadow_url}/v1/students"),
+        ..RequestSpec::default()
+    };
+    let (rsh, tsh) = recon_core::template::resolve_request(&shad_hit, None, None).unwrap();
+    let _ = client
+        .send(recon_airlock::inspect_outbound(rsh, tsh).unwrap(), &[])
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let shad_find = RequestSpec {
+        id: "api-shad-find".to_string(),
+        name: "Shadow Findings".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{base}/api/v1/shadow/findings"),
+        ..RequestSpec::default()
+    };
+    let (rsf, tsf) = recon_core::template::resolve_request(&shad_find, None, None).unwrap();
+    let sf_res = client
+        .send(recon_airlock::inspect_outbound(rsf, tsf).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(sf_res.status, 200);
+    let sf_json: Value = serde_json::from_str(&sf_res.body_text).unwrap();
+    assert!(!sf_json["findings"].as_array().unwrap().is_empty());
+
+    let shadow_stop = RequestSpec {
+        id: "api-shad-stop".to_string(),
+        name: "Shadow Stop".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/shadow/stop"),
+        headers: vec![recon_core::KeyValue::new(
+            "X-Recon-Token",
+            &running.session_token,
+        )],
+        ..RequestSpec::default()
+    };
+    let (rsx, tsx) = recon_core::template::resolve_request(&shadow_stop, None, None).unwrap();
+    let sx_res = client
+        .send(recon_airlock::inspect_outbound(rsx, tsx).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(sx_res.status, 200);
+
     running.task.abort();
 }

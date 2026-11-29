@@ -34,10 +34,17 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
 8. **Zero-PII Bug Report Capsules:**
    - MCP: `recon_export_capsule(run_id, markdown?)`
    - CLI: `recon capsule export <run-id> -o bug.capsule.json` / `recon capsule verify bug.capsule.json` / `recon capsule reproduce bug.capsule.json --base-url http://127.0.0.1:8080`
+9. **Freeze-to-Mock, Reverse Proxy, Shadow Mirror & Live Watch:**
+   - MCP: `recon_mock_export()` (Zero-PII `.recon-mock.json` snapshot)
+   - CLI: `recon mock --airlock --port 4010` / `recon proxy --target <url>` / `recon shadow --primary <v1> --candidate <v2>` / `recon watch --drift`
+10. **DAG Workflows, Micro-Load Lab & `fetchkeel` Pagination:**
+   - MCP: `recon_run_flow(flow_path, env?)` / `recon_load_test(request, total_requests<=500, concurrency<=25, ...)` / `recon_paginate(request, ...)`
+   - CLI: `recon flow run flows/onboard.flow.toml` / `recon load <req> -n 100 -c 10 --p99-budget-ms 150` / `recon paginate <req> --airlock --emit-fetchkeel stream.toml`
 
 ## Safety Contract
 
 - All `recon mcp` payloads and `--airlock` CLI outputs scrub secrets (`Bearer`, `Authorization`, Base64 Basic, tainted env vars) and deterministically pseudonymize PII using `MASKKEEL_SALT`.
+- `recon_load_test` over MCP is gated by `agent_policy.allow_load_envs` (default loopback-only) and capped at `500` requests / `25` concurrency.
 - Mutating HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) against non-local environments are blocked by `AgentPolicyEvaluator` unless explicitly permitted in `.recon.toml`.
-- Exit codes: `0` pass, `1` quality/assertion/firewall failure, `2` I/O/network/parse/config error.
+- Exit codes: `0` pass, `1` quality/assertion/SLA/firewall failure, `2` I/O/network/parse/config error.
 "#;

@@ -20,6 +20,16 @@ use recon_core::{
     EnvValue, HeaderEntry, HttpMethod, RequestSpec, Workspace, WorkspaceConfig, template,
 };
 use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
+use recon_lab::{
+    FlowSummary, LabError, LoadConfig, PaginationConfig, PaginationStrategy, discover_flows,
+    execute_flow, execute_paginated, load_flow, run_load_test, validate_dag,
+};
+use recon_proxy::{
+    CaptureProxyConfig, ChaosConfig, MockServerConfig, ShadowConfig, WatchConfig,
+    build_mock_pack_from_flight, export_captured_http, load_mock_pack, run_watch_loop,
+    save_mock_pack, select_impacted_requests, start_capture_proxy, start_mock_server,
+    start_shadow_proxy,
+};
 use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::json;
@@ -92,6 +102,20 @@ enum Commands {
     Contract(ContractArgs),
     /// Export, verify, and reproduce tamper-evident Zero-PII Bug Report Capsules.
     Capsule(CapsuleArgs),
+    /// Watch repo code & .http files and execute impacted requests automatically on save.
+    Watch(WatchArgs),
+    /// Serve a Zero-PII Freeze-to-Mock localhost server (with Chaos fault injection) or export a pack.
+    Mock(MockArgs),
+    /// Run a zero-cert localhost reverse proxy capturing live traffic into the Flight Recorder.
+    Proxy(ProxyArgs),
+    /// Run a zero-added-latency Shadow Mirror comparing primary vs candidate responses asynchronously.
+    Shadow(ShadowArgs),
+    /// List or run declarative multi-step DAG workflows (`flows/*.flow.toml`).
+    Flow(FlowArgs),
+    /// Execute a firewall-cleared HdrHistogram micro-load SLA benchmark.
+    Load(LoadArgs),
+    /// Auto-explore paginated endpoints (Link, Cursor, Page, Offset) and emit secret-free fetchkeel TOML.
+    Paginate(PaginateArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server for AI coding agents.
     Mcp,
     /// Print or install Recon's bundled SKILL.md for AI agents.
@@ -324,6 +348,161 @@ enum CapsuleSubcommand {
     },
 }
 
+#[derive(Args)]
+struct WatchArgs {
+    /// Directory to watch (defaults to `--workspace`).
+    path: Option<PathBuf>,
+    /// Target environment name.
+    #[arg(long)]
+    env: Option<String>,
+    /// Check Three-Way Drift Radar after each impacted run.
+    #[arg(long)]
+    drift: bool,
+    /// Run a single impact check immediately and exit (useful for CI/smoke verification).
+    #[arg(long)]
+    once: bool,
+}
+
+#[derive(Args)]
+struct MockArgs {
+    /// Port to bind on 127.0.0.1 (`0` chooses an ephemeral port).
+    #[arg(long, default_value_t = 4010)]
+    port: u16,
+    /// Serve strictly Zero-PII `maskkeel`-scrubbed bodies & headers.
+    #[arg(long)]
+    airlock: bool,
+    /// Artificial fixed latency in milliseconds injected per response.
+    #[arg(long, default_value_t = 0)]
+    latency_ms: u64,
+    /// Maximum per-request jitter in milliseconds added on top of `--latency-ms`.
+    #[arg(long, default_value_t = 0)]
+    jitter_ms: u64,
+    /// Probability `[0.0, 1.0]` of injecting an artificial error response.
+    #[arg(long, default_value_t = 0.0)]
+    error_rate: f64,
+    /// HTTP status emitted when chaos injects a fault.
+    #[arg(long, default_value_t = 503)]
+    error_status: u16,
+    /// Load frozen routes from an existing `.recon-mock.json` pack instead of `.recon/flight.db`.
+    #[arg(long)]
+    pack: Option<PathBuf>,
+    /// Write frozen mock pack JSON to `<FILE>` (exits `0` unless `--serve` is also passed).
+    #[arg(long)]
+    export_pack: Option<PathBuf>,
+    /// Start the HTTP listener even when `--export-pack` is supplied.
+    #[arg(long)]
+    serve: bool,
+}
+
+#[derive(Args)]
+struct ProxyArgs {
+    /// Upstream origin URL (e.g. `http://127.0.0.1:8080`).
+    #[arg(long)]
+    target: String,
+    /// Local capture proxy port (`0` picks an ephemeral port).
+    #[arg(long, default_value_t = 9090)]
+    port: u16,
+    /// Environment label recorded on captured Flight Recorder entries.
+    #[arg(long, default_value = "capture")]
+    env: String,
+    /// Optional path to write captured requests as a `.http` file upon shutdown.
+    #[arg(long)]
+    export_http: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ShadowArgs {
+    /// Authoritative primary upstream base URL.
+    #[arg(long)]
+    primary: String,
+    /// Candidate upstream base URL mirrored asynchronously in the background.
+    #[arg(long)]
+    candidate: String,
+    /// Local shadow proxy port.
+    #[arg(long, default_value_t = 9091)]
+    port: u16,
+    /// Also asynchronously mirror mutating HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`).
+    #[arg(long)]
+    mirror_mutations: bool,
+}
+
+#[derive(Args)]
+struct FlowArgs {
+    #[command(subcommand)]
+    cmd: FlowSubcommand,
+}
+
+#[derive(Subcommand)]
+enum FlowSubcommand {
+    /// List discovered `flows/*.flow.toml` workflows and their parallel waves.
+    List,
+    /// Execute a `.flow.toml` workflow DAG against an environment.
+    Run {
+        /// Path to `.flow.toml` or discovered workflow name.
+        flow: String,
+        /// Environment name (defaults to workspace `default_env`).
+        #[arg(long)]
+        env: Option<String>,
+    },
+}
+
+#[derive(Args)]
+struct LoadArgs {
+    /// Saved request ID/name or raw HTTP(S) URL.
+    target: String,
+    /// Environment name (defaults to workspace `default_env`).
+    #[arg(long)]
+    env: Option<String>,
+    /// Total requests to dispatch (omits when `--duration` is set unless explicitly provided).
+    #[arg(short = 'n', long)]
+    requests: Option<usize>,
+    /// Concurrent worker limit.
+    #[arg(short = 'c', long, default_value_t = 10)]
+    concurrency: usize,
+    /// Fixed duration run in seconds (used when `-n` is omitted).
+    #[arg(long)]
+    duration: Option<u64>,
+    /// Optional requests-per-second pacing target.
+    #[arg(long)]
+    rps: Option<f64>,
+    /// Fail SLA (exit 1) if p99 latency exceeds this millisecond budget.
+    #[arg(long)]
+    p99_budget_ms: Option<f64>,
+    /// Fail SLA (exit 1) if error rate exceeds this fraction (`0.0..=1.0`).
+    #[arg(long)]
+    max_error_rate: Option<f64>,
+}
+
+#[derive(Args)]
+struct PaginateArgs {
+    /// Saved request ID/name or raw HTTP(S) URL.
+    target: String,
+    /// Environment name (defaults to workspace `default_env`).
+    #[arg(long)]
+    env: Option<String>,
+    /// Traversal strategy (`auto`, `link_header`, `cursor`, `page_number`, `offset_limit`).
+    #[arg(long, default_value = "auto")]
+    strategy: String,
+    /// Maximum pages to traverse.
+    #[arg(long, default_value_t = 5)]
+    max_pages: usize,
+    /// Page size for query advance and generated manifest.
+    #[arg(long, default_value_t = 25)]
+    per_page: usize,
+    /// Dot/JSONPath expression pointing to rows array.
+    #[arg(long)]
+    data_path: Option<String>,
+    /// Dot/JSONPath expression pointing to cursor token.
+    #[arg(long)]
+    cursor_path: Option<String>,
+    /// Scrub every page through `maskkeel` Airlock before aggregating records.
+    #[arg(long)]
+    airlock: bool,
+    /// Write synthesized secret-free `fetchkeel` TOML manifest to `<FILE>`.
+    #[arg(long)]
+    emit_fetchkeel: Option<PathBuf>,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -364,6 +543,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Drift(args) => cmd_drift(&cli.workspace, args, fmt).await,
         Commands::Contract(args) => cmd_contract(&cli.workspace, args, fmt).await,
         Commands::Capsule(args) => cmd_capsule(&cli.workspace, &cli.salt, args, fmt).await,
+        Commands::Watch(args) => Box::pin(cmd_watch(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Mock(args) => cmd_mock(&cli.workspace, &cli.salt, args, fmt).await,
+        Commands::Proxy(args) => cmd_proxy(&cli.workspace, &cli.salt, args, fmt).await,
+        Commands::Shadow(args) => cmd_shadow(&cli.workspace, args, fmt).await,
+        Commands::Flow(args) => Box::pin(cmd_flow(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Load(args) => cmd_load(&cli.workspace, args, fmt).await,
+        Commands::Paginate(args) => {
+            Box::pin(cmd_paginate(&cli.workspace, &cli.salt, args, fmt)).await
+        }
         Commands::Mcp => {
             let ctx = recon_mcp::McpContext::open(cli.workspace, &cli.salt)?;
             Box::pin(recon_mcp::run_stdio(ctx)).await?;
@@ -1523,4 +1711,713 @@ async fn load_recent_full_runs_cli(ws: &Workspace, limit: usize) -> Result<Vec<R
     }
     flight.close().await?;
     Ok(out)
+}
+
+fn resolve_target_request(
+    ws: &Workspace,
+    target: &str,
+) -> std::result::Result<RequestSpec, ErrorEnvelope> {
+    if let Some(saved) = ws.find_request(target) {
+        return Ok(saved.clone());
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        return Ok(RequestSpec {
+            id: "cli-adhoc".to_string(),
+            name: format!("GET {target}"),
+            method: HttpMethod::Get,
+            url: target.to_string(),
+            ..RequestSpec::default()
+        });
+    }
+    Err(ErrorEnvelope {
+        code: "E_NOT_FOUND",
+        message: format!("request `{target}` not found in collections"),
+        fix_hint: "Pass a valid HTTP(S) URL or saved request ID/name.".to_string(),
+        retryable: false,
+    })
+}
+
+async fn run_impacted_batch(
+    root: &Path,
+    salt: &str,
+    env_override: Option<&str>,
+    changed: &[PathBuf],
+    run_drift: bool,
+    fmt: OutputFormat,
+) -> Result<bool> {
+    let ws = Workspace::load(root)?;
+    let scan_root = root.to_path_buf();
+    let scan = tokio::task::spawn_blocking(move || scan_repository(&scan_root)).await??;
+    let sel = if changed.is_empty() {
+        recon_proxy::WatchSelection {
+            changed_files: Vec::new(),
+            impacted_requests: ws.requests.clone(),
+            full_suite: true,
+        }
+    } else {
+        select_impacted_requests(changed, &ws, &scan)
+    };
+
+    let env_name = env_override.unwrap_or(&ws.config.default_env).to_string();
+    let env = ws.environment(Some(&env_name));
+    let wire = WireClient::new(WireClientConfig::default());
+    let mask_cfg = load_mask_config(&ws);
+    let engine = MaskEngine::new(
+        salt,
+        mask_cfg.email_domain.as_deref(),
+        mask_cfg.date_shift_days.unwrap_or(30),
+    );
+    let flight = FlightStore::open(ws.flight_db_path())?;
+    let mut all_ok = true;
+    let mut outcomes = Vec::new();
+
+    for req in &sel.impacted_requests {
+        let (resolved, taints) = template::resolve_request(req, env, None)?;
+        let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                all_ok = false;
+                outcomes.push(json!({
+                    "request": req.name,
+                    "passed": false,
+                    "error": e.to_string(),
+                }));
+                continue;
+            }
+        };
+        match Box::pin(wire.send(cleared, &req.assertions)).await {
+            Ok(resp) => {
+                let asserts_ok = if req.assertions.is_empty() {
+                    resp.status < 400
+                } else {
+                    resp.assertions.iter().all(|a| a.passed)
+                };
+                if !asserts_ok {
+                    all_ok = false;
+                }
+                let airlocked = scrub_response_for_ai(
+                    &resp.headers,
+                    &resp.body_text,
+                    &engine,
+                    &mask_cfg,
+                    &taints,
+                    &req.name,
+                    None,
+                );
+                let _ = flight
+                    .record_run(NewRunRecord {
+                        actor: ActorKind::Cli,
+                        actor_label: "watch".to_string(),
+                        request_id: req.id.clone(),
+                        request_name: req.name.clone(),
+                        env_name: env_name.clone(),
+                        method: resolved.method.as_str().to_string(),
+                        url: scrub_text_secrets(&resp.final_url, &taints).0,
+                        status: resp.status,
+                        protocol: resp.protocol,
+                        waterfall: resp.waterfall.clone(),
+                        tls: resp.tls,
+                        req_headers: Vec::new(),
+                        req_body: String::new(),
+                        res_headers: resp.headers,
+                        res_body: resp.body_text,
+                        wire_bytes: resp.wire_bytes,
+                        decoded_bytes: resp.decoded_bytes,
+                        assertions: resp.assertions.clone(),
+                        airlock_receipt: airlocked.receipt,
+                    })
+                    .await;
+                outcomes.push(json!({
+                    "request": req.name,
+                    "status": resp.status,
+                    "ms": resp.waterfall.total_ms,
+                    "passed": asserts_ok,
+                }));
+            }
+            Err(e) => {
+                all_ok = false;
+                outcomes.push(json!({
+                    "request": req.name,
+                    "passed": false,
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
+
+    let drift_summary = if run_drift {
+        let runs = load_recent_full_runs_cli(&ws, 30).await?;
+        let dr = compute_three_way_drift(Some(&scan), &ws, &runs);
+        if dr.breaking_count > 0 {
+            all_ok = false;
+        }
+        Some(dr)
+    } else {
+        None
+    };
+
+    flight.close().await?;
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "changed_files": sel.changed_files,
+                    "full_suite": sel.full_suite,
+                    "executed": outcomes.len(),
+                    "passed": all_ok,
+                    "results": outcomes,
+                    "drift": drift_summary,
+                }))?
+            );
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "Watch executed {} impacted request(s) [{}]",
+                outcomes.len(),
+                if all_ok {
+                    "PASS".green().bold().to_string()
+                } else {
+                    "FAIL".red().bold().to_string()
+                }
+            );
+            for o in &outcomes {
+                println!(
+                    "  {} {} ({})",
+                    if o["passed"].as_bool().unwrap_or(false) {
+                        "✓".green().to_string()
+                    } else {
+                        "✗".red().to_string()
+                    },
+                    o["request"].as_str().unwrap_or(""),
+                    o["status"].as_u64().unwrap_or(0)
+                );
+            }
+        }
+    }
+    Ok(all_ok)
+}
+
+async fn cmd_watch(
+    root: &Path,
+    salt: &str,
+    args: WatchArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
+    let watch_root = args.path.unwrap_or_else(|| root.to_path_buf());
+    if args.once {
+        let ok = Box::pin(run_impacted_batch(
+            &watch_root,
+            salt,
+            args.env.as_deref(),
+            &[],
+            args.drift,
+            fmt,
+        ))
+        .await?;
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
+    }
+
+    eprintln!(
+        "Recon watching {} for handler & .http changes (Ctrl-C to stop)…",
+        watch_root.display()
+    );
+    let root_owned = watch_root.clone();
+    let salt_owned = salt.to_string();
+    let env_owned = args.env;
+    let want_drift = args.drift;
+
+    run_watch_loop(
+        WatchConfig {
+            root: watch_root,
+            debounce_ms: 150,
+        },
+        move |changed| {
+            let r = root_owned.clone();
+            let s = salt_owned.clone();
+            let e = env_owned.clone();
+            async move {
+                let _ = run_impacted_batch(&r, &s, e.as_deref(), &changed, want_drift, fmt).await;
+            }
+        },
+        None,
+    )
+    .await?;
+
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_mock(root: &Path, salt: &str, args: MockArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    let mask_cfg = load_mask_config(&ws);
+    let engine = MaskEngine::new(
+        salt,
+        mask_cfg.email_domain.as_deref(),
+        mask_cfg.date_shift_days.unwrap_or(30),
+    );
+
+    let pack = if let Some(pack_path) = &args.pack {
+        load_mock_pack(pack_path)?
+    } else {
+        let flight = FlightStore::open(ws.flight_db_path())?;
+        let built =
+            build_mock_pack_from_flight(&flight, &ws.config.name, &engine, &mask_cfg, args.airlock)
+                .await?;
+        flight.close().await?;
+        built
+    };
+
+    if let Some(export_path) = &args.export_pack {
+        save_mock_pack(export_path, &pack)?;
+        if !args.serve {
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&pack)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "{} Exported {} frozen route(s) (airlock={}) to {}",
+                        "✓".green().bold(),
+                        pack.entries.len(),
+                        pack.airlocked,
+                        export_path.display()
+                    );
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    let cfg = MockServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port),
+        airlock: args.airlock,
+        chaos: ChaosConfig {
+            latency_ms: args.latency_ms,
+            jitter_ms: args.jitter_ms,
+            error_rate: args.error_rate,
+            error_status: args.error_status,
+        },
+    };
+    let srv = start_mock_server(cfg, pack).await?;
+    println!("http://{}", srv.addr);
+    eprintln!(
+        "Freeze-to-Mock listening on http://{} ({} routes, airlock={})",
+        srv.addr,
+        srv.stats().routes_count,
+        args.airlock
+    );
+    tokio::signal::ctrl_c().await?;
+    srv.shutdown();
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_proxy(
+    root: &Path,
+    salt: &str,
+    args: ProxyArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    let mask_cfg = load_mask_config(&ws);
+    let engine = MaskEngine::new(
+        salt,
+        mask_cfg.email_domain.as_deref(),
+        mask_cfg.date_shift_days.unwrap_or(30),
+    );
+    let flight = FlightStore::open(ws.flight_db_path())?;
+
+    let proxy = start_capture_proxy(
+        CaptureProxyConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port),
+            upstream_base_url: args.target,
+            env_name: args.env.clone(),
+        },
+        flight.clone(),
+        engine,
+        mask_cfg,
+    )
+    .await?;
+
+    println!("http://{}", proxy.addr);
+    eprintln!(
+        "Capture Reverse Proxy listening on http://{} (Ctrl-C to stop)…",
+        proxy.addr
+    );
+    tokio::signal::ctrl_c().await?;
+    let stats = proxy.stats();
+    proxy.shutdown();
+
+    if let Some(out_http) = &args.export_http {
+        let content = export_captured_http(&flight, Some(&args.env), 200).await?;
+        if let Some(p) = out_http.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(out_http, content)?;
+    }
+    flight.close().await?;
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            eprintln!(
+                "Captured {} request(s) ({} upstream errors).",
+                stats.captured_requests, stats.upstream_errors
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_shadow(root: &Path, args: ShadowArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    let shadow = start_shadow_proxy(ShadowConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port),
+        primary_url: args.primary,
+        candidate_url: args.candidate,
+        mirror_mutations: args.mirror_mutations,
+        volatile_paths: ws.config.volatile_paths,
+    })
+    .await?;
+
+    println!("http://{}", shadow.addr);
+    eprintln!(
+        "Shadow Mirror listening on http://{} (Ctrl-C to stop)…",
+        shadow.addr
+    );
+    tokio::signal::ctrl_c().await?;
+    let stats = shadow.stats();
+    let findings = shadow.findings();
+    shadow.shutdown();
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "stats": stats,
+                    "findings": findings,
+                }))?
+            );
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            eprintln!(
+                "Shadow summary: proxied={}, mirrored={}, regressions={}, dropped={}",
+                stats.total_proxied,
+                stats.mirrored_count,
+                stats.regressions_count,
+                stats.dropped_count
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_flow(root: &Path, salt: &str, args: FlowArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    match args.cmd {
+        FlowSubcommand::List => {
+            let discovered = discover_flows(root)?;
+            let summaries: Vec<FlowSummary> = discovered
+                .into_iter()
+                .filter_map(|(path, spec)| {
+                    let waves = validate_dag(&spec).ok()?;
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    Some(FlowSummary {
+                        name: spec.name,
+                        description: spec.description,
+                        file: rel,
+                        step_count: spec.steps.len(),
+                        waves,
+                    })
+                })
+                .collect();
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "flows": summaries }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    for f in &summaries {
+                        println!("{} ({} steps) — {}", f.name.bold(), f.step_count, f.file);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        FlowSubcommand::Run { flow, env } => {
+            let env_name = env.unwrap_or_else(|| ws.config.default_env.clone());
+            let direct = PathBuf::from(&flow);
+            let spec = if direct.is_file() {
+                load_flow(&direct)?
+            } else {
+                let rel = root.join(&direct);
+                if rel.is_file() {
+                    load_flow(&rel)?
+                } else {
+                    discover_flows(root)?
+                        .into_iter()
+                        .find(|(p, s)| {
+                            s.name.eq_ignore_ascii_case(&flow)
+                                || p.to_string_lossy().replace('\\', "/").ends_with(&flow)
+                        })
+                        .map(|(_, s)| s)
+                        .with_context(|| format!("workflow `{flow}` not found"))?
+                }
+            };
+
+            let wire = WireClient::new(WireClientConfig::default());
+            let flight = FlightStore::open(ws.flight_db_path())?;
+            let mask_cfg = load_mask_config(&ws);
+            let engine = MaskEngine::new(
+                salt,
+                mask_cfg.email_domain.as_deref(),
+                mask_cfg.date_shift_days.unwrap_or(30),
+            );
+            let report = Box::pin(execute_flow(
+                &spec,
+                &ws,
+                &env_name,
+                ActorKind::Cli,
+                &wire,
+                Some(&flight),
+                &engine,
+                &mask_cfg,
+                None,
+            ))
+            .await?;
+            flight.close().await?;
+
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Flow `{}` ({}) [{}] in {:.1}ms",
+                        report.flow_name.bold(),
+                        report.env_name,
+                        if report.passed {
+                            "PASS".green().bold().to_string()
+                        } else {
+                            "FAIL".red().bold().to_string()
+                        },
+                        report.total_duration_ms
+                    );
+                    for s in &report.steps {
+                        println!(
+                            "  [wave {}] {} -> {} ({:.1}ms){}",
+                            s.wave,
+                            s.id,
+                            if s.skipped {
+                                "SKIP".yellow().to_string()
+                            } else if s.passed {
+                                format!("HTTP {}", s.status.unwrap_or(0))
+                                    .green()
+                                    .to_string()
+                            } else {
+                                "FAIL".red().to_string()
+                            },
+                            s.duration_ms,
+                            s.error
+                                .as_deref()
+                                .map(|e| format!(" — {e}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+            }
+
+            Ok(if report.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+    }
+}
+
+async fn cmd_load(root: &Path, args: LoadArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    let env_name = args.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+    let req = match resolve_target_request(&ws, &args.target) {
+        Ok(r) => r,
+        Err(envelope) => {
+            emit_error(fmt, &envelope);
+            return Ok(ExitCode::from(2));
+        }
+    };
+
+    let cfg = LoadConfig {
+        concurrency: args.concurrency.max(1),
+        total_requests: if args.requests.is_none() && args.duration.is_some() {
+            None
+        } else {
+            Some(args.requests.unwrap_or(100))
+        },
+        duration_secs: args.duration,
+        target_rps: args.rps,
+        p99_budget_ms: args.p99_budget_ms,
+        max_error_rate: args.max_error_rate,
+    };
+
+    let wire = WireClient::new(WireClientConfig::default());
+    let report = match run_load_test(&req, env, &cfg, &wire).await {
+        Ok(rep) => rep,
+        Err(LabError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            emit_error(
+                fmt,
+                &ErrorEnvelope {
+                    code: "E_FIREWALL_BLOCKED",
+                    message: violations
+                        .iter()
+                        .map(|v| v.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    fix_hint: "Switch environment or update secret allowed_hosts.".to_string(),
+                    retryable: false,
+                },
+            );
+            return Ok(ExitCode::from(1));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "Load Lab: {} {} ({}) [{}]",
+                report.method.cyan().bold(),
+                report.url,
+                report.env_name,
+                if report.sla_passed {
+                    "SLA PASS".green().bold().to_string()
+                } else {
+                    "SLA FAIL".red().bold().to_string()
+                }
+            );
+            println!(
+                "  Requests: {} ok / {} fail ({:.1} RPS in {:.2}s)",
+                report.succeeded, report.failed, report.achieved_rps, report.elapsed_secs
+            );
+            println!(
+                "  Latency (ms): min={:.2}  p50={:.2}  p95={:.2}  p99={:.2}  max={:.2}",
+                report.min_ms, report.p50_ms, report.p95_ms, report.p99_ms, report.max_ms
+            );
+            for failure in &report.sla_failures {
+                println!("  {} {failure}", "!".red().bold());
+            }
+        }
+    }
+
+    Ok(if report.sla_passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+async fn cmd_paginate(
+    root: &Path,
+    salt: &str,
+    args: PaginateArgs,
+    fmt: OutputFormat,
+) -> Result<ExitCode> {
+    let ws = Workspace::load(root)?;
+    let env_name = args.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+    let req = match resolve_target_request(&ws, &args.target) {
+        Ok(r) => r,
+        Err(envelope) => {
+            emit_error(fmt, &envelope);
+            return Ok(ExitCode::from(2));
+        }
+    };
+
+    let strategy = PaginationStrategy::parse(&args.strategy)?;
+    let cfg = PaginationConfig {
+        strategy,
+        max_pages: args.max_pages,
+        per_page: args.per_page,
+        data_path: args.data_path,
+        cursor_path: args.cursor_path,
+        airlock: args.airlock,
+        ..PaginationConfig::default()
+    };
+
+    let wire = WireClient::new(WireClientConfig::default());
+    let mask_cfg = load_mask_config(&ws);
+    let engine = MaskEngine::new(
+        salt,
+        mask_cfg.email_domain.as_deref(),
+        mask_cfg.date_shift_days.unwrap_or(30),
+    );
+    let report = match Box::pin(execute_paginated(
+        &req, env, &cfg, &wire, &engine, &mask_cfg, None,
+    ))
+    .await
+    {
+        Ok(rep) => rep,
+        Err(LabError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            emit_error(
+                fmt,
+                &ErrorEnvelope {
+                    code: "E_FIREWALL_BLOCKED",
+                    message: violations
+                        .iter()
+                        .map(|v| v.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    fix_hint: "Switch environment or update secret allowed_hosts.".to_string(),
+                    retryable: false,
+                },
+            );
+            return Ok(ExitCode::from(1));
+        }
+        Err(other) => return Err(other.into()),
+    };
+
+    if let Some(out_toml) = &args.emit_fetchkeel {
+        if let Some(p) = out_toml.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(out_toml, &report.fetchkeel_manifest_toml)?;
+    }
+
+    match fmt {
+        OutputFormat::Json | OutputFormat::Agent => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Human | OutputFormat::Auto => {
+            println!(
+                "Paginated Explorer: strategy={:?}, pages={}, records={}, retries_429={}, airlock={}",
+                report.detected_strategy,
+                report.pages_fetched,
+                report.records_total,
+                report.retries_429,
+                report.airlocked
+            );
+            if !report.records_jsonl.is_empty() {
+                println!("{}", report.records_jsonl);
+            }
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
 }

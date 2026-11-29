@@ -25,6 +25,14 @@ use recon_core::jwt::find_and_decode_jwts;
 use recon_core::typegen::{TypeGenLang, generate_types};
 use recon_core::{EnvValue, HeaderEntry, RequestSpec, Workspace, template};
 use recon_flight::{ActorKind, FlightQuery, NewRunRecord, RunRecord, RunSummary};
+use recon_lab::{
+    FlowSummary, LoadConfig, PaginationConfig, discover_flows, execute_flow, execute_paginated,
+    load_flow, run_load_test, validate_dag,
+};
+use recon_proxy::{
+    ChaosConfig, MockServerConfig, ShadowConfig, build_mock_pack_from_flight, start_mock_server,
+    start_shadow_proxy,
+};
 use recon_scan::{
     ScanReport, SourceLocation, paths_match, scan_repository, sync_scan_to_workspace,
 };
@@ -1114,6 +1122,431 @@ pub async fn reproduce_capsule_handler(
     .await
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     Ok(Json(json!({ "replay": replay })))
+}
+
+pub async fn list_flows_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let discovered =
+        discover_flows(&state.workspace_root).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let mut summaries = Vec::with_capacity(discovered.len());
+    for (abs_path, spec) in discovered {
+        let rel = abs_path
+            .strip_prefix(&state.workspace_root)
+            .unwrap_or(&abs_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let waves = validate_dag(&spec).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        summaries.push(FlowSummary {
+            name: spec.name,
+            description: spec.description,
+            file: rel,
+            step_count: spec.steps.len(),
+            waves,
+        });
+    }
+    Ok(Json(json!({ "flows": summaries })))
+}
+
+#[derive(Deserialize)]
+pub struct RunFlowBody {
+    pub flow_path: String,
+    #[serde(default)]
+    pub env: Option<String>,
+}
+
+pub async fn run_flow_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RunFlowBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+
+    let candidate = PathBuf::from(&payload.flow_path);
+    let spec = if candidate.is_absolute() && candidate.is_file() {
+        load_flow(&candidate).map_err(|e| ApiError::BadRequest(e.to_string()))?
+    } else {
+        let rel = state.workspace_root.join(&candidate);
+        if rel.is_file() {
+            load_flow(&rel).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        } else {
+            discover_flows(&state.workspace_root)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                .into_iter()
+                .find(|(p, s)| {
+                    s.name.eq_ignore_ascii_case(&payload.flow_path)
+                        || p.to_string_lossy()
+                            .replace('\\', "/")
+                            .ends_with(&payload.flow_path)
+                })
+                .map(|(_, s)| s)
+                .ok_or_else(|| {
+                    ApiError::NotFound(format!("flow `{}` not found", payload.flow_path))
+                })?
+        }
+    };
+
+    let report = Box::pin(execute_flow(
+        &spec,
+        &ws,
+        &env_name,
+        ActorKind::Human,
+        &state.wire,
+        Some(&state.flight),
+        &state.mask_engine,
+        &state.mask_config,
+        None,
+    ))
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    Ok(Json(json!({ "report": report })))
+}
+
+#[derive(Deserialize)]
+pub struct RunLoadBody {
+    pub request: RequestSpec,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub config: LoadConfig,
+}
+
+pub async fn run_load_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RunLoadBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    match Box::pin(run_load_test(
+        &payload.request,
+        env,
+        &payload.config,
+        &state.wire,
+    ))
+    .await
+    {
+        Ok(report) => Ok(Json(json!({ "report": report }))),
+        Err(recon_lab::LabError::Firewall(AirlockError::FirewallBlocked {
+            violations, ..
+        })) => Err(ApiError::FirewallBlocked(violations)),
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RunPaginateBody {
+    pub request: RequestSpec,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub config: PaginationConfig,
+}
+
+pub async fn run_paginate_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<RunPaginateBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let env_name = payload.env.unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    match Box::pin(execute_paginated(
+        &payload.request,
+        env,
+        &payload.config,
+        &state.wire,
+        &state.mask_engine,
+        &state.mask_config,
+        None,
+    ))
+    .await
+    {
+        Ok(report) => Ok(Json(json!({ "report": report }))),
+        Err(recon_lab::LabError::Firewall(AirlockError::FirewallBlocked {
+            violations, ..
+        })) => Err(ApiError::FirewallBlocked(violations)),
+        Err(other) => Err(ApiError::BadRequest(other.to_string())),
+    }
+}
+
+pub async fn mock_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let guard = state.mock_handle.lock().await;
+    match guard.as_ref() {
+        Some(srv) => Ok(Json(json!({
+            "active": true,
+            "url": format!("http://{}", srv.addr),
+            "config": srv.config,
+            "stats": srv.stats(),
+        }))),
+        None => Ok(Json(json!({
+            "active": false,
+            "url": Value::Null,
+            "config": Value::Null,
+            "stats": Value::Null,
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MockStartBody {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_true_flag")]
+    pub airlock: bool,
+    #[serde(default)]
+    pub chaos: ChaosConfig,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+pub async fn mock_start_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<MockStartBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    {
+        let prev = state.mock_handle.lock().await.take();
+        if let Some(old) = prev {
+            old.shutdown();
+        }
+    }
+
+    let pack = build_mock_pack_from_flight(
+        &state.flight,
+        &ws.config.name,
+        &state.mask_engine,
+        &state.mask_config,
+        payload.airlock,
+    )
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let cfg = MockServerConfig {
+        bind_addr: std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            payload.port.unwrap_or(0),
+        ),
+        airlock: payload.airlock,
+        chaos: payload.chaos,
+    };
+    let srv = start_mock_server(cfg, pack.clone())
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let url = format!("http://{}", srv.addr);
+    let srv_cfg = srv.config.clone();
+    let stats = srv.stats();
+
+    *state.mock_handle.lock().await = Some(srv);
+
+    Ok(Json(json!({
+        "active": true,
+        "url": url,
+        "config": srv_cfg,
+        "stats": stats,
+        "pack": pack,
+    })))
+}
+
+pub async fn mock_stop_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let prev = state.mock_handle.lock().await.take();
+    let stopped = prev.is_some();
+    if let Some(old) = prev {
+        old.shutdown();
+    }
+    Ok(Json(json!({ "stopped": stopped, "active": false })))
+}
+
+#[derive(Deserialize)]
+pub struct MockExportBody {
+    #[serde(default = "default_true_flag")]
+    pub airlock: bool,
+}
+
+pub async fn mock_export_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<MockExportBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let pack = build_mock_pack_from_flight(
+        &state.flight,
+        &ws.config.name,
+        &state.mask_engine,
+        &state.mask_config,
+        payload.airlock,
+    )
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "pack": pack })))
+}
+
+pub async fn shadow_findings_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let guard = state.shadow_handle.lock().await;
+    match guard.as_ref() {
+        Some(srv) => Ok(Json(json!({
+            "active": true,
+            "url": format!("http://{}", srv.addr),
+            "config": srv.config,
+            "stats": srv.stats(),
+            "findings": srv.findings(),
+        }))),
+        None => Ok(Json(json!({
+            "active": false,
+            "url": Value::Null,
+            "config": Value::Null,
+            "stats": Value::Null,
+            "findings": [],
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ShadowStartBody {
+    pub primary_url: String,
+    pub candidate_url: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub mirror_mutations: bool,
+}
+
+pub async fn shadow_start_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ShadowStartBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws =
+        Workspace::load(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    {
+        let prev = state.shadow_handle.lock().await.take();
+        if let Some(old) = prev {
+            old.shutdown();
+        }
+    }
+
+    let cfg = ShadowConfig {
+        bind_addr: std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            payload.port.unwrap_or(0),
+        ),
+        primary_url: payload.primary_url,
+        candidate_url: payload.candidate_url,
+        mirror_mutations: payload.mirror_mutations,
+        volatile_paths: ws.config.volatile_paths,
+    };
+    let srv = start_shadow_proxy(cfg)
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let url = format!("http://{}", srv.addr);
+    let srv_cfg = srv.config.clone();
+    let stats = srv.stats();
+
+    *state.shadow_handle.lock().await = Some(srv);
+
+    Ok(Json(json!({
+        "active": true,
+        "url": url,
+        "config": srv_cfg,
+        "stats": stats,
+    })))
+}
+
+pub async fn shadow_stop_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let prev = state.shadow_handle.lock().await.take();
+    let stopped = prev.is_some();
+    if let Some(old) = prev {
+        old.shutdown();
+    }
+    Ok(Json(json!({ "stopped": stopped, "active": false })))
+}
+
+#[derive(Deserialize)]
+pub struct PagedSandboxQuery {
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub per_page: Option<usize>,
+}
+
+/// Paginated loopback sandbox endpoint returning 3 pages via RFC 5988 `Link` headers
+/// so `recon paginate` and `fetchkeel` exports work cleanly offline.
+pub async fn sandbox_students_paged(
+    AxumPath(env_name): AxumPath<String>,
+    Query(q): Query<PagedSandboxQuery>,
+) -> Response {
+    let all_students = [
+        json!({ "student_id": "001001", "full_name": "Elena Vance", "email": "elena@westminster.edu", "program": "MDiv", "gpa": 3.92 }),
+        json!({ "student_id": "001002", "full_name": "Marcus Cole", "email": "marcus@westminster.edu", "program": "MA", "gpa": 3.74 }),
+        json!({ "student_id": "001003", "full_name": "Hannah Kim", "email": "hannah@westminster.edu", "program": "ThM", "gpa": 3.88 }),
+        json!({ "student_id": "001004", "full_name": "David Park", "email": "david@westminster.edu", "program": "MDiv", "gpa": 3.65 }),
+        json!({ "student_id": "001005", "full_name": "Miriam Patel", "email": "miriam@westminster.edu", "program": "PhD", "gpa": 3.97 }),
+        json!({ "student_id": "001006", "full_name": "Caleb Reyes", "email": "caleb@westminster.edu", "program": "MAR", "gpa": 3.81 }),
+    ];
+
+    let per_page = q.per_page.unwrap_or(2).clamp(1, 6);
+    let total_pages = all_students.len().div_ceil(per_page);
+    let page = q.page.unwrap_or(1).max(1);
+
+    let start = (page - 1).saturating_mul(per_page);
+    let slice = if start >= all_students.len() {
+        &[][..]
+    } else {
+        let end = (start + per_page).min(all_students.len());
+        &all_students[start..end]
+    };
+
+    let body = json!({
+        "environment": env_name,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "students": slice,
+    });
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    if page < total_pages {
+        let next_link = format!(
+            "</_sandbox/{env_name}/v1/students-paged?page={}&per_page={per_page}>; rel=\"next\"",
+            page + 1
+        );
+        if let Ok(hv) = header::HeaderValue::from_str(&next_link) {
+            hdrs.insert(header::LINK, hv);
+        }
+    }
+
+    (StatusCode::OK, hdrs, Json(body)).into_response()
 }
 
 fn resolve_scan_root(workspace_root: &std::path::Path, rel_or_abs: Option<&str>) -> PathBuf {

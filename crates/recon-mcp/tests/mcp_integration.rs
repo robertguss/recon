@@ -203,6 +203,192 @@ pub fn routes() -> Router {
             .contains("E_AGENT_POLICY_DENIED")
     );
 
+    // 4. Phase 3 MCP checks: tools/list == 15, load caps & policy, paginate airlock, mock export Zero-PII, flow run
+    let list_req = json!({ "jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {} });
+    cli_w
+        .write_all(format!("{list_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let list_line = lines.next_line().await.unwrap().unwrap();
+    let list_val: Value = serde_json::from_str(&list_line).unwrap();
+    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 15);
+
+    // Reject total_requests > 500
+    let over_cap = json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_load_test",
+            "arguments": {
+                "url": format!("{}/v1/students", mock.uri()),
+                "total_requests": 501,
+                "concurrency": 5
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{over_cap}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let over_cap_val: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(over_cap_val["result"]["isError"], true);
+    assert!(
+        over_cap_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("E_AGENT_POLICY_DENIED")
+    );
+
+    // Block non-loopback non-allowlisted staging load test
+    let staging_load = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_load_test",
+            "arguments": {
+                "url": "https://staging.example.edu/v1/students",
+                "env": "staging",
+                "total_requests": 10,
+                "concurrency": 2
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{staging_load}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let staging_load_val: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(staging_load_val["result"]["isError"], true);
+    assert!(
+        staging_load_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("allow_load_envs")
+    );
+
+    // Allowed loopback load test passes cleanly
+    let local_load = json!({
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_load_test",
+            "arguments": {
+                "url": format!("{}/v1/students", mock.uri()),
+                "total_requests": 20,
+                "concurrency": 4,
+                "p99_budget_ms": 5000.0
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{local_load}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let local_load_line = lines.next_line().await.unwrap().unwrap();
+    let local_load_val: Value = serde_json::from_str(&local_load_line).unwrap();
+    assert_eq!(local_load_val["result"]["isError"], false);
+    assert!(
+        local_load_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"sla_passed\": true")
+    );
+
+    // recon_paginate scrubs PII & returns fetchkeel manifest
+    let paginate_req = json!({
+        "jsonrpc": "2.0",
+        "id": 44,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_paginate",
+            "arguments": {
+                "url": format!("{}/v1/students", mock.uri()),
+                "max_pages": 2
+            }
+        }
+    });
+    cli_w
+        .write_all(format!("{paginate_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let paginate_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!paginate_line.contains("Clara Realstudent"));
+    assert!(!paginate_line.contains("clara.realstudent@school.edu"));
+    let paginate_val: Value = serde_json::from_str(&paginate_line).unwrap();
+    assert_eq!(paginate_val["result"]["isError"], false);
+    assert!(
+        paginate_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fetchkeel_manifest_toml")
+    );
+
+    // recon_mock_export produces Zero-PII recon.mock/v1 pack
+    let mock_export_req = json!({
+        "jsonrpc": "2.0",
+        "id": 45,
+        "method": "tools/call",
+        "params": { "name": "recon_mock_export", "arguments": {} }
+    });
+    cli_w
+        .write_all(format!("{mock_export_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let mock_export_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!mock_export_line.contains("Clara Realstudent"));
+    assert!(!mock_export_line.contains("clara.realstudent@school.edu"));
+    assert!(!mock_export_line.contains("secretcookie"));
+    let mock_export_val: Value = serde_json::from_str(&mock_export_line).unwrap();
+    assert_eq!(mock_export_val["result"]["isError"], false);
+    assert!(
+        mock_export_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("recon.mock/v1")
+    );
+
+    // recon_run_flow executes workspace flow behind AgentPolicy
+    std::fs::create_dir_all(dir.path().join("flows")).unwrap();
+    std::fs::write(
+        dir.path().join("flows/smoke.flow.toml"),
+        "name = \"MCP Flow\"\n[[steps]]\nid = \"ping\"\nrequest = \"Ping\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("collections")).unwrap();
+    std::fs::write(
+        dir.path().join("collections/ping.http"),
+        format!("### Ping\n# @name Ping\nGET {}/v1/students\n", mock.uri()),
+    )
+    .unwrap();
+    let flow_req = json!({
+        "jsonrpc": "2.0",
+        "id": 46,
+        "method": "tools/call",
+        "params": { "name": "recon_run_flow", "arguments": { "flow_path": "flows/smoke.flow.toml" } }
+    });
+    cli_w
+        .write_all(format!("{flow_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let flow_line = lines.next_line().await.unwrap().unwrap();
+    let flow_val: Value = serde_json::from_str(&flow_line).unwrap();
+    assert_eq!(
+        flow_val["result"]["isError"], false,
+        "flow failed: {flow_line}"
+    );
+
     cli_w.shutdown().await.unwrap();
     drop(lines);
     let _ = server_task.await.unwrap();
