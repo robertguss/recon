@@ -6,7 +6,7 @@ use recon_airlock::{
     ComplianceReceipt, MaskConfig, MaskEngine, inspect_outbound, scrub_response_for_ai,
     scrub_text_secrets,
 };
-use recon_core::{EnvironmentSpec, RequestSpec, ResolvedRequest, TaintSpan, template};
+use recon_core::{EnvironmentSpec, RequestSpec, ResolvedRequest, TaintSpan};
 use recon_wire::tls::ensure_crypto_provider;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -178,13 +178,14 @@ impl Drop for WsSession {
 /// Connects to a WebSocket endpoint, sends `config.messages`, captures up to `config.max_receive`
 /// responses, closes cleanly, and returns a firewall-cleared (+ optional Airlock) transcript.
 pub async fn execute_ws_exchange(
+    workspace_root: Option<&std::path::Path>,
     req: &RequestSpec,
     env: Option<&EnvironmentSpec>,
     config: &WsExchangeConfig,
     mask_engine: &MaskEngine,
     mask_config: &MaskConfig,
 ) -> Result<WsExchangeReport> {
-    let (resolved, taints) = resolve_and_clear_ws_request(req, env)?;
+    let (resolved, taints) = resolve_and_clear_ws_request(workspace_root, req, env).await?;
     let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
     let client_req = build_ws_client_request(&resolved)?;
 
@@ -307,13 +308,14 @@ pub async fn execute_ws_exchange(
 
 /// Opens a persistent interactive WebSocket session backed by a clean background read/write task.
 pub async fn connect_ws_session(
+    workspace_root: Option<&std::path::Path>,
     req: &RequestSpec,
     env: Option<&EnvironmentSpec>,
     airlock: bool,
     mask_engine: MaskEngine,
     mask_config: MaskConfig,
 ) -> Result<WsSession> {
-    let (resolved, taints) = resolve_and_clear_ws_request(req, env)?;
+    let (resolved, taints) = resolve_and_clear_ws_request(workspace_root, req, env).await?;
     let safe_url = scrub_text_secrets(&resolved.url, &taints).0;
     let client_req = build_ws_client_request(&resolved)?;
 
@@ -420,13 +422,15 @@ fn push_session_frame(
     guard.push_back(frame);
 }
 
-fn resolve_and_clear_ws_request(
+async fn resolve_and_clear_ws_request(
+    workspace_root: Option<&std::path::Path>,
     req: &RequestSpec,
     env: Option<&EnvironmentSpec>,
 ) -> Result<(ResolvedRequest, Vec<TaintSpan>)> {
     let mut normalized = req.clone();
     normalized.url = normalize_ws_scheme(&normalized.url);
-    let (resolved, taints) = template::resolve_request(&normalized, env, None)?;
+    let (resolved, taints) =
+        crate::prepare_proto_request(workspace_root, &normalized, env, None).await?;
     let mut ws_resolved = resolved;
     ws_resolved.url = normalize_ws_scheme(&ws_resolved.url);
     let cleared = inspect_outbound(ws_resolved, taints.clone())?;

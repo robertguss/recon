@@ -4,7 +4,7 @@ import type { AssertionSpec, DiscoveredRoute, KeyValue, RequestSpec } from '../t
 import { formatEditorUri, getBodyText, looksLikeCurl, methodColorVar } from '../utils';
 import { CodeEditor } from './CodeEditor';
 
-type ComposerTab = 'params' | 'auth' | 'headers' | 'body' | 'assertions' | 'scope';
+type ComposerTab = 'params' | 'auth' | 'headers' | 'body' | 'scripts' | 'assertions' | 'scope';
 
 interface RequestComposerProps {
   request: RequestSpec;
@@ -47,6 +47,8 @@ export function RequestComposer({
   const effectiveHandler =
     request.handler_location ??
     (matchedRoute ? `${matchedRoute.location.file}:${matchedRoute.location.line}` : null);
+  const scriptCount =
+    (request.pre_script?.trim() ? 1 : 0) + (request.post_script?.trim() ? 1 : 0);
 
   const handleUrlChange = (val: string) => {
     if (looksLikeCurl(val)) {
@@ -235,6 +237,7 @@ export function RequestComposer({
             ['auth', 'Auth'],
             ['headers', `Headers (${request.headers.length})`],
             ['body', 'Body'],
+            ['scripts', scriptCount > 0 ? `Scripts (${scriptCount})` : 'Scripts'],
             ['assertions', `Assertions (${request.assertions.length})`],
             ['scope', `Secret Scope (${request.taint_scopes.length})`],
           ] as [ComposerTab, string][]
@@ -898,6 +901,95 @@ export function RequestComposer({
               <Plus className="h-3.5 w-3.5" />
               <span>Add `status == 200` Assertion</span>
             </button>
+          </div>
+        )}
+
+        {tab === 'scripts' && (
+          <div className="p-4 space-y-3 text-[12px]">
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2"
+              style={{
+                background: 'var(--airlock-soft)',
+                borderColor: 'rgba(38,181,206,0.28)',
+                color: 'var(--airlock)',
+              }}
+            >
+              <div>
+                <div className="font-medium">Sandboxed Pure-Rust Rhai Hooks (50k Op Cap)</div>
+                <p className="text-[11px] opacity-85">
+                  No filesystem, network, or secret access (<code>age://</code> / Secret env vars return <code>""</code>). Saved in <code>.http</code> as <code># @pre-script</code> &amp; <code># @post-script</code>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...request,
+                      pre_script: 'req_set_header("X-Trace-Id", uuid());\nlog("trace attached");',
+                    })
+                  }
+                  className="rounded border px-2 py-0.5 text-[10.5px] cursor-pointer"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                >
+                  + Pre Header
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChange({
+                      ...request,
+                      post_script:
+                        'expect(res.status == 200, "status == 200");\nlog("latency=" + res.latency_ms);',
+                    })
+                  }
+                  className="rounded border px-2 py-0.5 text-[10.5px] cursor-pointer"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                >
+                  + Assert Status
+                </button>
+              </div>
+            </div>
+
+            <label className="block space-y-1">
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Pre-Request Script <code className="mono text-[11px]">(env_get, env_set, req_set_header, req_set_query, uuid, sha256_hex)</code>
+              </span>
+              <textarea
+                rows={4}
+                value={request.pre_script ?? ''}
+                onChange={(e) =>
+                  onChange({ ...request, pre_script: e.target.value ? e.target.value : null })
+                }
+                placeholder={'// Pre-Request Rhai\n// req_set_header("X-Trace-Id", uuid());'}
+                className="mono w-full rounded border p-2.5 text-[12px] outline-none resize-y"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span style={{ color: 'var(--text-secondary)' }}>
+                Post-Response Script <code className="mono text-[11px]">(res.status, res.json, res.headers, expect, env_set, log)</code>
+              </span>
+              <textarea
+                rows={5}
+                value={request.post_script ?? ''}
+                onChange={(e) =>
+                  onChange({ ...request, post_script: e.target.value ? e.target.value : null })
+                }
+                placeholder={'// Post-Response Rhai\n// expect(res.status == 200, "ok");\n// log("count=" + res.json.count);'}
+                className="mono w-full rounded border p-2.5 text-[12px] outline-none resize-y"
+                style={{
+                  background: 'var(--bg-surface)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            </label>
           </div>
         )}
 

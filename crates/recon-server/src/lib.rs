@@ -17,6 +17,7 @@ use recon_proxy::{RunningMockServer, RunningShadowProxy};
 use recon_scan::ScanReport;
 use recon_wire::{WireClient, WireClientConfig};
 use rust_embed::Embed;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -57,6 +58,8 @@ pub struct ServerState {
     pub shadow_handle: Arc<tokio::sync::Mutex<Option<RunningShadowProxy>>>,
     /// Optional interactive WebSocket console session.
     pub ws_session: Arc<tokio::sync::Mutex<Option<WsSession>>>,
+    /// Active / recent browser loopback PKCE login sessions keyed by `session_id`.
+    pub pkce_sessions: Arc<tokio::sync::Mutex<HashMap<String, routes::PkceSessionRecord>>>,
     /// Bound socket address.
     listen_addr: Arc<SocketAddr>,
 }
@@ -127,6 +130,7 @@ pub async fn start_server(
         mock_handle: Arc::new(tokio::sync::Mutex::new(None)),
         shadow_handle: Arc::new(tokio::sync::Mutex::new(None)),
         ws_session: Arc::new(tokio::sync::Mutex::new(None)),
+        pkce_sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         listen_addr: Arc::new(actual_addr),
     };
 
@@ -260,6 +264,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/api/v1/vault/set", post(routes::vault_set_handler))
         .route("/api/v1/vault/{key}", delete(routes::vault_delete_handler))
         .route(
+            "/api/v1/vault/recipients",
+            post(routes::vault_add_recipient_handler),
+        )
+        .route(
             "/api/v1/auth/oauth2/status",
             get(routes::oauth2_status_handler),
         )
@@ -268,12 +276,24 @@ pub fn build_router(state: ServerState) -> Router {
             post(routes::oauth2_token_handler),
         )
         .route(
+            "/api/v1/auth/oauth2/pkce/start",
+            post(routes::oauth2_pkce_start_handler),
+        )
+        .route(
+            "/api/v1/auth/oauth2/pkce/{session_id}",
+            get(routes::oauth2_pkce_status_handler),
+        )
+        .route(
             "/api/v1/auth/oauth2/{profile}",
             delete(routes::oauth2_evict_handler),
         )
         .route(
             "/api/v1/auth/sign/preview",
             post(routes::sign_preview_handler),
+        )
+        .route(
+            "/_sandbox/oauth/authorize",
+            get(routes::sandbox_oauth_authorize),
         )
         .route("/_sandbox/oauth/token", post(routes::sandbox_oauth_token))
         .route("/_sandbox/{env}/v1/students", get(routes::sandbox_students))

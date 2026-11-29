@@ -19,6 +19,7 @@ recon-lab.workspace = true
 recon-proto.workspace = true
 recon-proxy.workspace = true
 recon-scan.workspace = true
+recon-script.workspace = true
 recon-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true

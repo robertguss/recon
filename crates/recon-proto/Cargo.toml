@@ -22,6 +22,7 @@ prost.workspace = true
 prost-reflect.workspace = true
 protox.workspace = true
 recon-airlock.workspace = true
+recon-auth.workspace = true
 recon-core.workspace = true
 recon-wire.workspace = true
 serde.workspace = true

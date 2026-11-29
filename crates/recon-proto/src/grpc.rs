@@ -13,7 +13,7 @@ use recon_airlock::{
     scrub_text_secrets,
 };
 use recon_core::{
-    AuthConfig, BodySpec, EnvironmentSpec, HeaderEntry, HttpMethod, KeyValue, RequestSpec, template,
+    AuthConfig, BodySpec, EnvironmentSpec, HeaderEntry, HttpMethod, KeyValue, RequestSpec,
 };
 use recon_wire::tls::{build_tls_config, connect_tls};
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,7 @@ pub fn inspect_proto_files(
 /// Invokes a unary or server-streaming gRPC endpoint natively over HTTP/2 (`h2` or `h2c`)
 /// behind Recon's Outbound Secret Firewall and optional `maskkeel` PII Airlock.
 pub async fn invoke_grpc(
+    workspace_root: Option<&std::path::Path>,
     call: &GrpcCallRequest,
     env: Option<&EnvironmentSpec>,
     mask_engine: &MaskEngine,
@@ -199,7 +200,8 @@ pub async fn invoke_grpc(
         ..RequestSpec::default()
     };
 
-    let (resolved, taints) = template::resolve_request(&req_spec, env, None)?;
+    let (resolved, taints) =
+        crate::prepare_proto_request(workspace_root, &req_spec, env, None).await?;
     let cleared = inspect_outbound(resolved, taints.clone())?;
     let (mut wire_req, _, _) = cleared.into_parts();
     wire_req.body = framed_body;

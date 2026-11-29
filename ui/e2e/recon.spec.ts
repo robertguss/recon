@@ -116,6 +116,15 @@ test.describe('Recon End-to-End UI Suite', () => {
     await expect(page.locator('.cm-content')).not.toContainText('elena.original@westminster.edu');
     await expect(page.locator('.cm-content')).not.toContainText('123-45-6789');
 
+    // 3b. Phase 6: Sandboxed Rhai post_script assertion + Script Output ribbon
+    await page.getByRole('button', { name: /^Scripts/i }).click();
+    await page
+      .getByPlaceholder(/\/\/ Post-Response Rhai/i)
+      .fill('expect(res.status == 200, "rhai ok"); log("e2e script ran");');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(page.getByText('script: rhai ok')).toBeVisible();
+    await expect(page.getByText('e2e script ran')).toBeVisible();
+
     // 4. Outbound Secret Leak Firewall blocks Stripe Prod Key Leak Check
     await page.getByRole('button', { name: /Stripe Prod Key Leak Check/i }).click();
     await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -189,11 +198,20 @@ test.describe('Recon End-to-End UI Suite', () => {
     await page.getByPlaceholder('Secret Value (encrypted locally)').fill('sk_test_e2e_secret_000');
     await page.getByRole('button', { name: 'Save to Vault' }).click();
     await expect(page.getByText('age://STRIPE_TEAM_KEY')).toBeVisible();
+    await expect(page.getByText(/Team Recipients/)).toBeVisible();
     expect(await page.textContent('body')).not.toContain('sk_test_e2e_secret_000');
 
     await page.getByRole('button', { name: 'OAuth 2.0 / OIDC' }).click();
     await page.getByRole('button', { name: 'Acquire Token' }).click();
     await expect(page.getByText('sandbox-demo')).toBeVisible();
+
+    const [popup] = await Promise.all([
+      page.waitForEvent('popup'),
+      page.getByRole('button', { name: 'Start PKCE Login' }).click(),
+    ]);
+    await popup.waitForLoadState('domcontentloaded');
+    await expect(page.getByText('sandbox-pkce')).toBeVisible({ timeout: 10_000 });
+    await popup.close();
     expect(await page.textContent('body')).not.toContain('recon_sandbox_tok_');
 
     await page.getByRole('button', { name: 'SigV4 & HMAC' }).click();

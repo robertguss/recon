@@ -22,6 +22,7 @@ use recon_proto::{
 };
 use recon_proxy::build_mock_pack_from_flight;
 use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
+use recon_script::{PostScriptResponse, run_post_script, run_pre_script};
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -468,12 +469,35 @@ async fn call_tool(
                 }
             }
 
+            let mut merged_overrides = std::collections::HashMap::new();
+            let mut script_logs: Vec<String> = Vec::new();
+            if let Some(pre) = req_spec
+                .pre_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let pre_res = run_pre_script(pre, env, None).map_err(|e| e.to_string())?;
+                merged_overrides.extend(pre_res.overrides);
+                for kv in pre_res.extra_headers {
+                    req_spec
+                        .headers
+                        .retain(|h| !h.key.eq_ignore_ascii_case(&kv.key));
+                    req_spec.headers.push(kv);
+                }
+                for kv in pre_res.extra_query {
+                    req_spec.query.retain(|q| q.key != kv.key);
+                    req_spec.query.push(kv);
+                }
+                script_logs.extend(pre_res.logs);
+            }
+
+            let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
             let (resolved, taints) = Box::pin(prepare_request(
                 &ctx.workspace_root,
                 &req_spec,
                 env,
                 &ctx.wire,
-                None,
+                overrides_opt,
             ))
             .await
             .map_err(|e| match e {
@@ -492,11 +516,66 @@ async fn call_tool(
 
             let cleared = inspect_outbound(resolved.clone(), taints.clone())
                 .map_err(|e| format!("E_FIREWALL_BLOCKED: {e}"))?;
-            let resp = ctx
+            let mut resp = ctx
                 .wire
                 .send(cleared, &req_spec.assertions)
                 .await
                 .map_err(|e| e.to_string())?;
+
+            let mut captured_vars: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            if let Some(post) = req_spec
+                .post_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let post_res = run_post_script(
+                    post,
+                    &PostScriptResponse {
+                        status: resp.status,
+                        body: &resp.body_text,
+                        headers: &resp.headers,
+                        latency_ms: resp.waterfall.total_ms,
+                    },
+                    env,
+                    overrides_opt,
+                )
+                .map_err(|e| e.to_string())?;
+                resp.assertions.extend(post_res.assertions);
+                script_logs.extend(post_res.logs);
+                for (k, v) in post_res.captured_vars {
+                    let scrubbed_val = {
+                        let mut alias_guard = ctx.aliases.lock().await;
+                        scrub_response_for_ai(
+                            &[],
+                            &v,
+                            &ctx.mask_engine,
+                            &ctx.mask_config,
+                            &taints,
+                            &req_spec.name,
+                            Some(&mut alias_guard),
+                        )
+                        .body
+                    };
+                    captured_vars.insert(k, scrubbed_val);
+                }
+            }
+            let mut script_logs_safe: Vec<String> = Vec::with_capacity(script_logs.len());
+            for line in script_logs {
+                let mut alias_guard = ctx.aliases.lock().await;
+                script_logs_safe.push(
+                    scrub_response_for_ai(
+                        &[],
+                        &line,
+                        &ctx.mask_engine,
+                        &ctx.mask_config,
+                        &taints,
+                        &req_spec.name,
+                        Some(&mut alias_guard),
+                    )
+                    .body,
+                );
+            }
 
             let airlocked = {
                 let mut alias_guard = ctx.aliases.lock().await;
@@ -561,6 +640,8 @@ async fn call_tool(
                 "airlocked_body": airlocked.body,
                 "masked_paths": airlocked.masked_paths,
                 "compliance_receipt": airlocked.receipt,
+                "script_logs": script_logs_safe,
+                "captured_vars": captured_vars,
             }))
         }
         "recon_twin_run" => {
@@ -983,6 +1064,7 @@ async fn call_tool(
                 .clamp(500, 60_000);
 
             let report = Box::pin(stream_sse(
+                Some(&ctx.workspace_root),
                 &req_spec,
                 env,
                 &SseRequestConfig {
@@ -1052,6 +1134,7 @@ async fn call_tool(
                 .clamp(500, 30_000);
 
             let report = Box::pin(execute_ws_exchange(
+                Some(&ctx.workspace_root),
                 &req_spec,
                 env,
                 &WsExchangeConfig {
@@ -1112,6 +1195,7 @@ async fn call_tool(
 
             if introspect {
                 let schema = Box::pin(introspect_graphql(
+                    Some(&ctx.workspace_root),
                     url,
                     &[],
                     &Default::default(),
@@ -1128,6 +1212,7 @@ async fn call_tool(
             }
 
             let resp = Box::pin(execute_graphql(
+                Some(&ctx.workspace_root),
                 &GraphQlRequest {
                     url: url.to_string(),
                     query,
@@ -1218,6 +1303,7 @@ async fn call_tool(
             }
 
             let resp = Box::pin(invoke_grpc(
+                Some(&ctx.workspace_root),
                 &GrpcCallRequest {
                     endpoint,
                     proto_files,

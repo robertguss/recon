@@ -487,4 +487,22 @@ message HelloRes { string message = 1; }
         .assert()
         .success()
         .stdout(predicate::str::contains("AWS4-HMAC-SHA256"));
+
+    // 9. Phase 6: .http # @auth + # @pre-script + # @post-script execution via `recon test`
+    let scripted_http = format!(
+        "### Scripted Students\n# @name Scripted Students\n# @auth {{\"kind\":\"hmac\",\"secret\":\"abc\",\"algorithm\":\"sha256\",\"header_name\":\"X-Sig\",\"payload_template\":\"{{method}}:{{path}}\",\"encoding\":\"hex\"}}\n# @pre-script req_set_header(\"X-Pre\", \"1\");\n# @post-script expect(res.status == 200, \"cli rhai ok\");\nGET {}/v1/students\n",
+        server.uri()
+    );
+    std::fs::write(d8.join("collections/scripted.http"), scripted_http).unwrap();
+    tokio::task::spawn_blocking(move || {
+        recon_cmd()
+            .args(["--workspace"])
+            .arg(&d8)
+            .args(["test", "Scripted", "--format", "json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("script: cli rhai ok"));
+    })
+    .await
+    .unwrap();
 }

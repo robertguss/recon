@@ -1,0 +1,24 @@
+[package]
+name = "recon-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sandboxed, bounded pure-Rust Rhai pre-request and post-response scripting engine for Recon."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+recon-core.workspace = true
+rhai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+indexmap.workspace = true

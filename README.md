@@ -7,7 +7,7 @@
 
 > **Install / Download:** Install from source with `cargo install --path crates/recon-cli`, or grab prebuilt CLI & Tauri v2 desktop binaries (Linux, macOS, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/robertguss/recon/releases).
 
-Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections, an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, a Zero-Plaintext Age crypto vault (`age://` + `env://` + `op://` + `keychain://`) & OAuth 2.0/PKCE/AWS SigV4/HMAC signers, native real-time & typed protocols (SSE/AI streams, WebSocket, GraphQL, zero-`protoc` gRPC), and a 21-tool Model Context Protocol (MCP) server for AI coding agents.
+Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections (`# @auth`, `# @pre-script`, `# @post-script`), an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, a Zero-Plaintext Age crypto vault (`age://` + `env://` + `op://` + `keychain://`), OAuth 2.0/PKCE/AWS SigV4/HMAC signers unified across HTTP/SSE/WS/GraphQL/gRPC, a sandboxed Rhai scripting engine (`recon-script`), and a 21-tool Model Context Protocol (MCP) server for AI coding agents.
 
 ---
 
@@ -19,7 +19,8 @@ Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-frien
 | **Runtime Footprint** | **Single native Rust binary** + optional Tauri v2 shell | Electron desktop (~350MB+) | Electron desktop | Electron desktop |
 | **Collection Storage** | Plain **Git-native `.http`** files + `# @handler` links | Proprietary JSON | Custom `.bru` DSL | JSON / YAML DB export |
 | **Outbound Secret Leak Firewall** | **Typestate-enforced** host-scoped secret taint guard + **Age `.recon.secrets.age` team vault** | Basic secret masking in UI only | `.env` gitignore | Manual env vars |
-| **OAuth 2.0 & Request Signing** | **Client Credentials, Refresh, PKCE loopback, AWS SigV4, HMAC-SHA256/512** + offline sandbox | Cloud-synced OAuth | Basic OAuth2 | Cloud/plugin auth |
+| **OAuth 2.0 & Request Signing** | **Client Credentials, Refresh, PKCE UI loopback, AWS SigV4, HMAC-SHA256/512** across HTTP & protocols | Cloud-synced OAuth | Basic OAuth2 | Cloud/plugin auth |
+| **Pre/Post Scripting** | **Pure-Rust 50k-op Rhai sandbox (`recon-script`)** with Zero-Secret isolation & Postman migration | Node/custom JS VM | Node JS | Node JS |
 | **PII Airlock & Compliance Receipts** | **Deterministic `maskkeel` HMAC-SHA256**, zero-leak check, SHA-256 receipt | Not built-in | Not built-in | Not built-in |
 | **CI Runner Limits** | **Unlimited** local/CI (`recon test`, exit `0`/`1`/`2`) | Collection runner limits on free tiers | Unlimited CLI | Inso CLI |
 | **Code-to-Collection Drift Radar** | **Tree-sitter AST + OpenAPI + Flight** 3-way drift & ODCS v3.2.0 | OpenAPI lint only | None | OpenAPI lint |
@@ -102,7 +103,7 @@ recon auth sign-preview --scheme aws_sigv4 --url https://iam.amazonaws.com/?Acti
 
 ---
 
-## Workspace Crates Architecture (Phases 1–5)
+## Workspace Crates Architecture (Phases 1–6)
 
 All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV `1.90`, and zero panics across FFI/network boundaries.
 
@@ -118,6 +119,7 @@ All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV 
 | [`recon-lab`](file:///home/exedev/Projects/recon/crates/recon-lab) | Topological DAG workflow engine (`*.flow.toml`), `HdrHistogram` micro-load tester with p95/p99 SLA budgets, smart pagination + `fetchkeel` TOML synthesis |
 | [`recon-proto`](file:///home/exedev/Projects/recon/crates/recon-proto) | SSE & OpenAI/Anthropic/Gemini LLM stream inspector (TTFT & tok/s), interactive/scripted WebSockets, GraphQL + `__schema`, pure-Rust zero-`protoc` gRPC |
 | [`recon-auth`](file:///home/exedev/Projects/recon/crates/recon-auth) | Git-committed Age X25519 team vault (`.recon.secrets.age`), pluggable secret URIs (`age://`, `env://`, `file://`, `op://`, `keychain://`), OAuth 2.0/PKCE lifecycle, pure-Rust AWS SigV4 & HMAC-SHA256/512 signers |
+| [`recon-script`](file:///home/exedev/Projects/recon/crates/recon-script) | Sandboxed, 50k-op bounded pure-Rust Rhai pre-request & post-response scripting engine (`# @pre-script`, `# @post-script`, `expect()`, `env_set()`) with Zero-Secret isolation |
 | [`recon-mcp`](file:///home/exedev/Projects/recon/crates/recon-mcp) | 21-tool stdio JSON-RPC 2.0 MCP server strictly gated by Agent Policy, PII Airlock & Zero-Plaintext vault controls |
 | [`recon-server`](file:///home/exedev/Projects/recon/crates/recon-server) | Localhost Axum + WebSocket server embedding `ui/dist/` and offline protocol + OAuth 2.0 sandboxes |
 | [`recon-cli`](file:///home/exedev/Projects/recon/crates/recon-cli) | Unified `recon` CLI (`vault`, `auth`, `send`, `twin`, `test`, `sse`, `ws`, `graphql`, `grpc`, `mcp`, `skill`) with TTY-aware `--format auto\|human\|agent\|json` |

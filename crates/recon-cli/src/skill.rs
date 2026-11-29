@@ -43,10 +43,13 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
 11. **Real-Time & Typed Protocols (SSE/AI Streams, WebSocket, GraphQL, Zero-`protoc` gRPC — 21 MCP tools):**
    - MCP: `recon_sse_stream(target|url, ...)` / `recon_ws_exchange(target|url, messages?)` / `recon_graphql(url, query|introspect)` / `recon_grpc_call(proto_files, inspect_only|service+method)`
    - CLI: `recon sse <req> --airlock` / `recon ws wss://... --send '{...}' --airlock` / `recon graphql <url> --introspect` / `recon grpc <endpoint> --proto api.proto --service Svc --method Call`
-12. **Auth, Secrets & Age Crypto Vault (Zero-Plaintext over MCP/UI):**
-   - Encrypted team secrets in Git-committed `.recon.secrets.age` + local `.recon/vault.key` or `RECON_AGE_KEY`; pluggable URIs `age://KEY`, `env://VAR`, `file://path`, `op://vault/item/field`, `keychain://svc/acct`.
+12. **Auth, Secrets & Age Crypto Vault (Zero-Plaintext over MCP/UI, Unified Across All Protocols):**
+   - Encrypted team secrets in Git-committed `.recon.secrets.age` + local `.recon/vault.key` or `RECON_AGE_KEY`; pluggable URIs `age://KEY`, `env://VAR`, `file://path`, `op://vault/item/field`, `keychain://svc/acct` — honored uniformly across HTTP, SSE, WebSocket, GraphQL, and gRPC.
+   - `.http` persistence directives: `# @auth <json>`, `# @pre-script <line>`, and `# @post-script <line>`.
    - CLI: `recon vault init|keygen|set|list|delete|add-recipient` and `recon auth status|oauth2-token|oauth2-login|sign-preview` (AWS SigV4 & HMAC-SHA256/512).
    - MCP (Zero-Plaintext): `recon_vault_list` / `recon_auth_status`.
+13. **Sandboxed Rhai Scripting (`recon-script`, Zero-Secret Isolation):**
+   - Pure-Rust 50k-op capped Rhai hooks (`# @pre-script` & `# @post-script`): `env_get(k)` (plain config only; never secrets), `env_set(k, v)`, `req_set_header(k, v)`, `req_set_query(k, v)`, `expect(cond, label)`, `log(msg)`, `uuid()`, `sha256_hex(s)`, `res.status`, `res.json`, `res.headers`.
 
 ## Safety Contract
 

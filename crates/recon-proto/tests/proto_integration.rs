@@ -10,7 +10,10 @@ use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use recon_airlock::{MaskConfig, MaskEngine, MaskStrategy};
-use recon_core::{EnvValue, EnvironmentSpec, HttpMethod, KeyValue, RequestSpec};
+use recon_core::{
+    AuthConfig, EnvValue, EnvironmentSpec, HmacAlgorithm, HmacEncoding, HttpMethod, KeyValue,
+    RequestSpec,
+};
 use recon_proto::{
     GraphQlRequest, GrpcCallRequest, ProtoError, SseRequestConfig, WsExchangeConfig,
     encode_grpc_frame, execute_graphql, execute_ws_exchange, inspect_proto_files,
@@ -109,6 +112,7 @@ async fn sse_openai_and_anthropic_stream_ttft_and_airlock() {
         ..RequestSpec::default()
     };
     let oai_rep = stream_sse(
+        None,
         &oai_req,
         None,
         &SseRequestConfig {
@@ -135,6 +139,7 @@ async fn sse_openai_and_anthropic_stream_ttft_and_airlock() {
         ..RequestSpec::default()
     };
     let ant_rep = stream_sse(
+        None,
         &ant_req,
         None,
         &SseRequestConfig {
@@ -182,6 +187,7 @@ async fn websocket_exchange_echo_airlock_and_firewall() {
     };
 
     let rep = execute_ws_exchange(
+        None,
         &req,
         None,
         &WsExchangeConfig {
@@ -222,6 +228,7 @@ async fn websocket_exchange_echo_airlock_and_firewall() {
         ..RequestSpec::default()
     };
     let err = execute_ws_exchange(
+        None,
         &fw_req,
         Some(&env),
         &WsExchangeConfig::default(),
@@ -290,7 +297,7 @@ async fn graphql_introspection_and_query_with_partial_errors() {
     let url = format!("http://{addr}/graphql");
     let wire = WireClient::new(WireClientConfig::default());
 
-    let schema = introspect_graphql(&url, &[], &Default::default(), None, &wire)
+    let schema = introspect_graphql(None, &url, &[], &Default::default(), None, &wire)
         .await
         .expect("introspect succeeds");
     assert_eq!(schema.queries.len(), 1);
@@ -304,6 +311,7 @@ async fn graphql_introspection_and_query_with_partial_errors() {
     let engine = MaskEngine::new("gql-salt", Some("example.edu"), 30);
 
     let res = execute_graphql(
+        None,
         &GraphQlRequest {
             url,
             query: "query { student(id: \"001\") { id email } }".to_string(),
@@ -431,6 +439,7 @@ service EchoService {
 
     // 1. Unary gRPC + Zero-PII Airlock
     let unary = invoke_grpc(
+        None,
         &GrpcCallRequest {
             endpoint: format!("http://{grpc_addr}"),
             proto_files: vec![proto_path.clone()],
@@ -461,6 +470,7 @@ service EchoService {
 
     // 2. Server-streaming gRPC + Zero-PII Airlock
     let stream_resp = invoke_grpc(
+        None,
         &GrpcCallRequest {
             endpoint: format!("http://{grpc_addr}"),
             proto_files: vec![proto_path],
@@ -485,4 +495,130 @@ service EchoService {
     let all_json = serde_json::to_string(&stream_resp.messages).unwrap();
     assert!(!all_json.contains("s1.real@westminster.edu"));
     assert!(!all_json.contains("s2.real@westminster.edu"));
+}
+
+#[tokio::test]
+async fn graphql_and_sse_use_age_vault_and_hmac_auth() {
+    async fn echo_headers_gql(hdrs: HeaderMap) -> impl IntoResponse {
+        let auth = hdrs
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let sig = hdrs
+            .get("x-gql-sig")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        axum::Json(json!({
+            "data": { "auth": auth, "signed": !sig.is_empty() }
+        }))
+    }
+
+    async fn echo_headers_sse(hdrs: HeaderMap) -> impl IntoResponse {
+        let auth = hdrs
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\ndata: [DONE]\n\n",
+            if auth == "Bearer vault_gql_secret_123" {
+                "auth-ok"
+            } else {
+                "auth-missing"
+            }
+        );
+        (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            )],
+            body,
+        )
+    }
+
+    let addr = start_axum_test_server(
+        Router::new()
+            .route("/graphql", post(echo_headers_gql))
+            .route("/sse", get(echo_headers_sse)),
+    )
+    .await
+    .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    recon_auth::init_vault(dir.path(), &[]).unwrap();
+    recon_auth::vault_set_secret(
+        dir.path(),
+        "GQL_TOKEN",
+        "vault_gql_secret_123",
+        vec!["127.0.0.1".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+
+    let mut env = EnvironmentSpec {
+        name: "local".to_string(),
+        ..EnvironmentSpec::default()
+    };
+    env.variables.insert(
+        "API_TOKEN".to_string(),
+        EnvValue::Plain("age://GQL_TOKEN".to_string()),
+    );
+
+    let wire = WireClient::new(WireClientConfig::default());
+    let engine = MaskEngine::new("proto-auth", None, 30);
+    let mask_cfg = MaskConfig::default();
+
+    // GraphQL with HMAC auth + age:// secret header
+    let gql_res = execute_graphql(
+        Some(dir.path()),
+        &GraphQlRequest {
+            url: format!("http://{addr}/graphql"),
+            query: "{ ping }".to_string(),
+            variables: None,
+            operation_name: None,
+            headers: vec![KeyValue::new("Authorization", "Bearer {{API_TOKEN}}")],
+            auth: AuthConfig::Hmac {
+                secret: "age://GQL_TOKEN".to_string(),
+                algorithm: HmacAlgorithm::Sha256,
+                header_name: "X-Gql-Sig".to_string(),
+                timestamp_header: None,
+                payload_template: "{method}:{path}".to_string(),
+                encoding: HmacEncoding::Hex,
+            },
+            timeout_ms: 5_000,
+            airlock: true,
+        },
+        Some(&env),
+        &wire,
+        &engine,
+        &mask_cfg,
+    )
+    .await
+    .expect("GraphQL with age:// and HMAC succeeds");
+    assert_eq!(gql_res.data["signed"], true);
+
+    // SSE with age:// secret injected cleanly and firewall-cleared for 127.0.0.1
+    let sse_req = RequestSpec {
+        id: "sse-age".to_string(),
+        name: "SSE Age".to_string(),
+        method: HttpMethod::Get,
+        url: format!("http://{addr}/sse"),
+        headers: vec![KeyValue::new("Authorization", "Bearer {{API_TOKEN}}")],
+        ..RequestSpec::default()
+    };
+    let sse_res = stream_sse(
+        Some(dir.path()),
+        &sse_req,
+        Some(&env),
+        &SseRequestConfig {
+            airlock: true,
+            ..SseRequestConfig::default()
+        },
+        &engine,
+        &mask_cfg,
+    )
+    .await
+    .expect("SSE with age:// succeeds");
+    assert_eq!(sse_res.assembled_text, "auth-ok");
 }

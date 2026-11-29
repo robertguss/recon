@@ -651,6 +651,39 @@ message HelloRes { string greeting = 1; }
     assert!(!auth_line.contains("mcp_raw_rt_666"));
     assert!(auth_line.contains("mcp-prof"));
 
+    // Phase 6: recon_send_request executes # @pre-script / # @post-script cleanly behind PII Airlock
+    std::fs::create_dir_all(dir.path().join("collections")).unwrap();
+    let scripted_http = format!(
+        "### Scripted Students\n# @name Scripted Students\n# @pre-script log(\"mcp pre\");\n# @post-script expect(res.status == 200, \"mcp rhai ok\"); env_set(\"seen_email\", res.json.email); log(\"seen \" + res.json.email);\nGET {}/v1/students\n",
+        mock.uri()
+    );
+    std::fs::write(dir.path().join("collections/scripted.http"), scripted_http).unwrap();
+    let send_script_req = json!({
+        "jsonrpc": "2.0",
+        "id": 57,
+        "method": "tools/call",
+        "params": {
+            "name": "recon_send_request",
+            "arguments": { "request": "Scripted Students" }
+        }
+    });
+    cli_w
+        .write_all(format!("{send_script_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let send_script_line = lines.next_line().await.unwrap().unwrap();
+    let send_script_val: Value = serde_json::from_str(&send_script_line).unwrap();
+    assert_eq!(
+        send_script_val["result"]["isError"], false,
+        "scripted send failed: {send_script_line}"
+    );
+    assert!(send_script_line.contains("script: mcp rhai ok"));
+    assert!(
+        !send_script_line.contains("clara.realstudent@school.edu"),
+        "raw PII leaked into MCP script_logs/captured_vars: {send_script_line}"
+    );
+
     cli_w.shutdown().await.unwrap();
     drop(lines);
     let _ = server_task.await.unwrap();

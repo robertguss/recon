@@ -79,6 +79,8 @@ export function App() {
   } | null>(null);
   const [twinResult, setTwinResult] = useState<TwinApiResponse | null>(null);
   const [jwts, setJwts] = useState<DecodedJwt[]>([]);
+  const [scriptLogs, setScriptLogs] = useState<string[]>([]);
+  const [capturedVars, setCapturedVars] = useState<Record<string, string>>({});
   const [respTab, setRespTab] = useState<ResponseTab>('pretty');
 
   const [demoBlur, setDemoBlur] = useState(false);
@@ -225,6 +227,8 @@ export function App() {
         setRedirects(res.redirects);
         setDiffVsPrev(res.diff_vs_prev ?? null);
         setJwts(res.jwts);
+        setScriptLogs(res.script_logs ?? []);
+        setCapturedVars(res.captured_vars ?? {});
         setFirewallViolations(null);
         await loadWorkspace();
       } catch (e) {
@@ -268,6 +272,8 @@ export function App() {
         setActiveRun(detail.run);
         setActiveAirlock(detail.airlock);
         setJwts(detail.jwts);
+        setScriptLogs([]);
+        setCapturedVars({});
         setRedirects([]);
       } catch (e) {
         showToast(String(e));
@@ -541,6 +547,8 @@ export function App() {
             twinResult={twinResult}
             drift={driftReport}
             jwts={jwts}
+            scriptLogs={scriptLogs}
+            capturedVars={capturedVars}
             activeTab={respTab}
             onTabChange={setRespTab}
             demoBlur={demoBlur}

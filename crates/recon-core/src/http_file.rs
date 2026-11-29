@@ -1,5 +1,5 @@
 use crate::error::{CoreError, Result};
-use crate::model::{AssertionSpec, BodySpec, HttpMethod, KeyValue, RequestSpec};
+use crate::model::{AssertionSpec, AuthConfig, BodySpec, HttpMethod, KeyValue, RequestSpec};
 use std::collections::HashMap;
 use url::Url;
 
@@ -9,6 +9,9 @@ use url::Url;
 /// - `# @name <Display Name>`
 /// - `# @folder <Folder/Subfolder>`
 /// - `# @handler <rel/path.rs:123>`
+/// - `# @auth <json>` (serialized [`AuthConfig`] for `bearer`, `basic`, `api_key`, `oauth2`, `aws_sigv4`, `hmac`)
+/// - `# @pre-script <line>` (repeatable Rhai pre-request script lines)
+/// - `# @post-script <line>` (repeatable Rhai post-response script lines)
 /// - `# @assert status == 200` | `status in 200..299` | `header <name> exists` | `header <name> == <val>` | `jsonpath $.a == b` | `jsonpath $.a exists` | `latency < 500ms` | `body contains <str>`
 /// - `# @taint-scope <host-pattern>`
 /// - `# @timeout <ms>`
@@ -85,6 +88,9 @@ fn parse_block(
     let mut heading_name: Option<String> = None;
     let mut folder: Option<String> = None;
     let mut handler_location: Option<String> = None;
+    let mut auth = AuthConfig::None;
+    let mut pre_script_lines: Vec<String> = Vec::new();
+    let mut post_script_lines: Vec<String> = Vec::new();
     let mut assertions: Vec<AssertionSpec> = Vec::new();
     let mut taint_scopes: Vec<String> = Vec::new();
     let mut timeout_ms: u64 = 15_000;
@@ -118,6 +124,21 @@ fn parse_block(
                 if !loc.is_empty() {
                     handler_location = Some(loc.to_string());
                 }
+            } else if let Some(rest) = body.strip_prefix("@auth ") {
+                auth = serde_json::from_str::<AuthConfig>(rest.trim()).map_err(|e| {
+                    CoreError::Parse {
+                        context: "@auth".to_string(),
+                        message: format!("invalid @auth JSON directive: {e}"),
+                    }
+                })?;
+            } else if body == "@pre-script" {
+                pre_script_lines.push(String::new());
+            } else if let Some(rest) = body.strip_prefix("@pre-script ") {
+                pre_script_lines.push(rest.to_string());
+            } else if body == "@post-script" {
+                post_script_lines.push(String::new());
+            } else if let Some(rest) = body.strip_prefix("@post-script ") {
+                post_script_lines.push(rest.to_string());
             } else if let Some(rest) = body.strip_prefix("@taint-scope ") {
                 for host in rest.split(',').map(str::trim).filter(|h| !h.is_empty()) {
                     taint_scopes.push(host.to_string());
@@ -202,6 +223,9 @@ fn parse_block(
         .unwrap_or_else(|| format!("{} {}", method.as_str(), base_url));
     let id = make_request_id(source_file, &display_name, index);
 
+    let pre_script = (!pre_script_lines.is_empty()).then(|| pre_script_lines.join("\n"));
+    let post_script = (!post_script_lines.is_empty()).then(|| post_script_lines.join("\n"));
+
     Ok(Some(RequestSpec {
         id,
         name: display_name,
@@ -212,8 +236,10 @@ fn parse_block(
         url: base_url,
         query,
         headers,
-        auth: crate::model::AuthConfig::None,
+        auth,
         body,
+        pre_script,
+        post_script,
         assertions,
         taint_scopes,
         timeout_ms,
@@ -236,6 +262,29 @@ pub fn serialize_http_file(requests: &[RequestSpec]) -> String {
         }
         if let Some(handler) = &req.handler_location {
             out.push_str(&format!("# @handler {handler}\n"));
+        }
+        if req.auth != AuthConfig::None
+            && let Ok(auth_json) = serde_json::to_string(&req.auth)
+        {
+            out.push_str(&format!("# @auth {auth_json}\n"));
+        }
+        if let Some(pre) = &req.pre_script {
+            for line in pre.lines() {
+                if line.is_empty() {
+                    out.push_str("# @pre-script\n");
+                } else {
+                    out.push_str(&format!("# @pre-script {line}\n"));
+                }
+            }
+        }
+        if let Some(post) = &req.post_script {
+            for line in post.lines() {
+                if line.is_empty() {
+                    out.push_str("# @post-script\n");
+                } else {
+                    out.push_str(&format!("# @post-script {line}\n"));
+                }
+            }
         }
         for scope in &req.taint_scopes {
             out.push_str(&format!("# @taint-scope {scope}\n"));
@@ -541,5 +590,71 @@ Content-Type: application/json
         let serialized = serialize_http_file(&parsed);
         let reparsed = parse_http_file(&serialized, Some("collections/sis.http")).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn round_trip_phase5_auth_and_scripts() {
+        use crate::model::{HmacAlgorithm, HmacEncoding, OAuth2Grant};
+
+        let requests = vec![
+            RequestSpec {
+                id: "auth-oauth".to_string(),
+                name: "OAuth Req".to_string(),
+                method: HttpMethod::Get,
+                url: "https://api.example.edu/v1/me".to_string(),
+                auth: AuthConfig::OAuth2 {
+                    grant: OAuth2Grant::ClientCredentials,
+                    token_url: "https://auth.example.edu/token".to_string(),
+                    auth_url: None,
+                    client_id: "cid".to_string(),
+                    client_secret: Some("age://CLIENT_SEC".to_string()),
+                    scope: Some("read:students".to_string()),
+                    audience: None,
+                    profile: Some("team".to_string()),
+                    use_pkce: true,
+                },
+                pre_script: Some("let x = uuid();\nreq_set_header(\"X-Req\", x);".to_string()),
+                post_script: Some("expect(res.status == 200, \"ok\");\nlog(\"done\");".to_string()),
+                ..RequestSpec::default()
+            },
+            RequestSpec {
+                id: "auth-sigv4".to_string(),
+                name: "SigV4 Req".to_string(),
+                method: HttpMethod::Post,
+                url: "https://iam.amazonaws.com/".to_string(),
+                auth: AuthConfig::AwsSigV4 {
+                    access_key_id: "age://AWS_AK".to_string(),
+                    secret_access_key: "age://AWS_SK".to_string(),
+                    session_token: None,
+                    region: "us-east-1".to_string(),
+                    service: "iam".to_string(),
+                },
+                ..RequestSpec::default()
+            },
+            RequestSpec {
+                id: "auth-hmac".to_string(),
+                name: "HMAC Req".to_string(),
+                method: HttpMethod::Post,
+                url: "https://webhooks.example.edu/hook".to_string(),
+                auth: AuthConfig::Hmac {
+                    secret: "age://HOOK_SEC".to_string(),
+                    algorithm: HmacAlgorithm::Sha256,
+                    header_name: "X-Signature".to_string(),
+                    timestamp_header: Some("X-Timestamp".to_string()),
+                    payload_template: "{timestamp}:{body}".to_string(),
+                    encoding: HmacEncoding::Hex,
+                },
+                ..RequestSpec::default()
+            },
+        ];
+
+        let serialized = serialize_http_file(&requests);
+        let reparsed = parse_http_file(&serialized, None).unwrap();
+        assert_eq!(reparsed.len(), 3);
+        assert_eq!(reparsed[0].auth, requests[0].auth);
+        assert_eq!(reparsed[0].pre_script, requests[0].pre_script);
+        assert_eq!(reparsed[0].post_script, requests[0].post_script);
+        assert_eq!(reparsed[1].auth, requests[1].auth);
+        assert_eq!(reparsed[2].auth, requests[2].auth);
     }
 }

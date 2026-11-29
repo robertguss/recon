@@ -861,7 +861,7 @@ message HelloReply { string message = 1; }
         name: "Vault Delete".to_string(),
         method: HttpMethod::Delete,
         url: format!("{base}/api/v1/vault/STRIPE_TEAM_KEY"),
-        headers: vec![token_hdr],
+        headers: vec![token_hdr.clone()],
         ..RequestSpec::default()
     };
     let (rvd, tvd) = recon_core::template::resolve_request(&vault_del_api, None, None).unwrap();
@@ -873,6 +873,158 @@ message HelloReply { string message = 1; }
     let vd_json: Value = serde_json::from_str(&vd_res.body_text).unwrap();
     assert_eq!(vd_json["deleted"], true);
     assert_eq!(vd_json["status"]["entry_count"], 0);
+
+    // Phase 6: Teammate Vault Recipient, Full Offline PKCE Loopback Flow & Rhai Scripting
+    let teammate = recon_auth::generate_identity();
+    let add_rec_api = RequestSpec {
+        id: "api-vault-rec".to_string(),
+        name: "Vault Add Recipient".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/vault/recipients"),
+        headers: vec![token_hdr.clone()],
+        body: recon_core::BodySpec::Json(json!({ "recipient": teammate.public_key }).to_string()),
+        ..RequestSpec::default()
+    };
+    let (rrec, trec) = recon_core::template::resolve_request(&add_rec_api, None, None).unwrap();
+    let rec_res = client
+        .send(recon_airlock::inspect_outbound(rrec, trec).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_res.status, 200,
+        "recipient error: {}",
+        rec_res.body_text
+    );
+    let rec_json: Value = serde_json::from_str(&rec_res.body_text).unwrap();
+    assert_eq!(
+        rec_json["status"]["recipients"].as_array().unwrap().len(),
+        2
+    );
+
+    let pkce_start_api = RequestSpec {
+        id: "api-pkce-start".to_string(),
+        name: "PKCE Start".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/auth/oauth2/pkce/start"),
+        headers: vec![token_hdr.clone()],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "auth_url": format!("{base}/_sandbox/oauth/authorize"),
+                "token_url": format!("{base}/_sandbox/oauth/token"),
+                "client_id": "pkce-srv",
+                "profile": "sandbox-pkce-srv",
+                "allowed_hosts": ["127.0.0.1"],
+                "use_pkce": true
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rpks, tpks) = recon_core::template::resolve_request(&pkce_start_api, None, None).unwrap();
+    let pks_res = client
+        .send(recon_airlock::inspect_outbound(rpks, tpks).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        pks_res.status, 200,
+        "pkce start failed: {}",
+        pks_res.body_text
+    );
+    let pks_json: Value = serde_json::from_str(&pks_res.body_text).unwrap();
+    let sid = pks_json["session_id"].as_str().unwrap().to_string();
+    let auth_url = pks_json["authorize_url"].as_str().unwrap().to_string();
+
+    // Simulate browser visiting authorize_url -> 303 redirect -> local PKCE loopback callback
+    let browser_req = RequestSpec {
+        id: "pkce-browser".to_string(),
+        name: "PKCE Browser Redirect".to_string(),
+        method: HttpMethod::Get,
+        url: auth_url,
+        follow_redirects: true,
+        ..RequestSpec::default()
+    };
+    let (rbr, tbr) = recon_core::template::resolve_request(&browser_req, None, None).unwrap();
+    let br_res = client
+        .send(recon_airlock::inspect_outbound(rbr, tbr).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(br_res.status, 200);
+
+    let mut pkce_done = false;
+    for _ in 0..30 {
+        let poll_req = RequestSpec {
+            id: "pkce-poll".to_string(),
+            name: "PKCE Poll".to_string(),
+            method: HttpMethod::Get,
+            url: format!("{base}/api/v1/auth/oauth2/pkce/{sid}"),
+            ..RequestSpec::default()
+        };
+        let (rpl, tpl) = recon_core::template::resolve_request(&poll_req, None, None).unwrap();
+        let pl_res = client
+            .send(recon_airlock::inspect_outbound(rpl, tpl).unwrap(), &[])
+            .await
+            .unwrap();
+        assert_eq!(pl_res.status, 200);
+        assert!(!pl_res.body_text.contains("recon_sandbox_tok_"));
+        let pl_json: Value = serde_json::from_str(&pl_res.body_text).unwrap();
+        if pl_json["state"] == "completed" {
+            assert_eq!(pl_json["token"]["profile"], "sandbox-pkce-srv");
+            pkce_done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(pkce_done, "PKCE loopback session did not complete in time");
+
+    let send_script_api = RequestSpec {
+        id: "api-send-script".to_string(),
+        name: "Send With Rhai Scripts".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/send"),
+        headers: vec![token_hdr],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "request": {
+                    "id": "scripted-sandbox",
+                    "name": "Scripted Sandbox",
+                    "method": "GET",
+                    "url": format!("{base}/_sandbox/local/v1/students"),
+                    "query": [],
+                    "headers": [],
+                    "auth": { "kind": "none" },
+                    "body": { "kind": "none" },
+                    "pre_script": "req_set_header(\"X-Script\", \"yes\"); log(\"pre-ok\");",
+                    "post_script": "expect(res.status == 200, \"srv rhai ok\"); env_set(\"cnt\", res.json.count); log(\"post-ok\");",
+                    "assertions": [],
+                    "taint_scopes": [],
+                    "timeout_ms": 5000,
+                    "follow_redirects": true
+                },
+                "env": "local"
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rss, tss) = recon_core::template::resolve_request(&send_script_api, None, None).unwrap();
+    let ss_res = client
+        .send(recon_airlock::inspect_outbound(rss, tss).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        ss_res.status, 200,
+        "send script failed: {}",
+        ss_res.body_text
+    );
+    let ss_json: Value = serde_json::from_str(&ss_res.body_text).unwrap();
+    assert_eq!(
+        ss_json["run"]["assertions"][0]["assertion"],
+        "script: srv rhai ok"
+    );
+    assert_eq!(ss_json["run"]["assertions"][0]["passed"], true);
+    assert!(ss_json["script_logs"].to_string().contains("pre-ok"));
+    assert!(ss_json["script_logs"].to_string().contains("post-ok"));
+    assert!(ss_json["captured_vars"]["cnt"].as_str().is_some());
 
     running.task.abort();
 }

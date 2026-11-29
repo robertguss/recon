@@ -22,6 +22,8 @@ import type {
   OAuth2StatusResponse,
   PaginationConfig,
   PaginationReport,
+  PkceStartResponse,
+  PkceStatusResponse,
   RequestSpec,
   RunRecord,
   RunSummary,
@@ -375,7 +377,36 @@ export const reconApi = {
       { method: 'DELETE' },
     ),
 
+  vaultAddRecipient: (recipient: string) =>
+    apiFetch<VaultStatusResponse>('/api/v1/vault/recipients', {
+      method: 'POST',
+      body: JSON.stringify({ recipient }),
+    }),
+
   oauth2Status: () => apiFetch<OAuth2StatusResponse>('/api/v1/auth/oauth2/status'),
+
+  oauth2PkceStart: (params: {
+    auth_url: string;
+    token_url: string;
+    client_id: string;
+    client_secret?: string | null;
+    scope?: string | null;
+    audience?: string | null;
+    profile?: string | null;
+    allowed_hosts?: string[];
+    use_pkce?: boolean;
+    env?: string;
+    timeout_secs?: number;
+  }) =>
+    apiFetch<PkceStartResponse>('/api/v1/auth/oauth2/pkce/start', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+
+  oauth2PkceStatus: (sessionId: string) =>
+    apiFetch<PkceStatusResponse>(
+      `/api/v1/auth/oauth2/pkce/${encodeURIComponent(sessionId)}`,
+    ),
 
   oauth2AcquireToken: (params: {
     grant?: 'client_credentials' | 'refresh_token' | 'authorization_code';

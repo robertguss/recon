@@ -12,6 +12,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Pure-Rust **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** signer verified against official AWS test vectors, plus configurable **HMAC-SHA256 / HMAC-SHA512** (`hex` & `base64`) header signing.
   - Managed **OAuth 2.0 / OIDC** token lifecycle (`client_credentials`, automatic `refresh_token`, and interactive `authorization_code` + `S256` PKCE loopback flow) backed by `.recon/tokens.json` and an offline `/_sandbox/oauth/token` server route.
   - Strictly **Zero-Plaintext** REST endpoints (`/api/v1/vault/*`, `/api/v1/auth/*`), CLI (`recon vault`, `recon auth`), **21-tool MCP server** (`recon_vault_list`, `recon_auth_status`), **Auth & Secrets Vault** UI modal (`Age Vault`, `OAuth 2.0 / OIDC`, `SigV4 & HMAC` tabs + `⌘K` actions), and expanded Request Composer Auth forms.
+- **Phase 6 — Sandboxed Rhai Scripting, Unified Protocol Auth & UI PKCE / Vault Recipients:**
+  - `recon-script`: Pure-Rust sandboxed Rhai engine (`#![forbid(unsafe_code)]`, 50k op cap, disabled `eval`, Zero-Secret `env_get` isolation) powering `# @pre-script` & `# @post-script` hooks, `expect()` assertions, and scrubbed `script_logs` / `captured_vars` across Server, MCP, CLI, and UI (`Scripts` composer tab + **Script Output** inspector ribbon).
+  - `.http` persistence (`# @auth <json>`, `# @pre-script`, `# @post-script`) and Postman collection migration for `awsv4`, `oauth2`, and `pm.environment.set` / `pm.response.to.have.status` scripts.
+  - Unified `recon-auth` (`age://`, OAuth2, AWS SigV4, HMAC) across all `recon-proto` protocol engines (SSE, WebSocket, GraphQL, gRPC).
+  - Dual-stack TCP fallback in `recon-wire` and `recon-proto` for reliable CI loopback networking.
+  - Interactive UI **PKCE Loopback Login** (`/api/v1/auth/oauth2/pkce/start`, `/_sandbox/oauth/authorize`) and **Team Recipients** (`POST /api/v1/vault/recipients`) inside `AuthVaultModal`.
 
 ## [0.1.0] - 2026-11-29
 

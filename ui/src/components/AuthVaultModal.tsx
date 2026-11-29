@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  ExternalLink,
   KeyRound,
   Lock,
   Plus,
@@ -10,10 +11,12 @@ import {
   Signature,
   Trash2,
   Unlock,
+  Users,
   X,
 } from 'lucide-react';
 import { reconApi } from '../api/client';
 import type {
+  PkceStartResponse,
   SignaturePreview,
   TokenMeta,
   VaultEntryMeta,
@@ -30,17 +33,15 @@ interface AuthVaultModalProps {
   onClose: () => void;
 }
 
-function deriveSandboxOAuthUrl(sandboxBaseUrl: string): string {
+function deriveSandboxOrigin(sandboxBaseUrl: string): string {
   if (sandboxBaseUrl.startsWith('https://') || sandboxBaseUrl.startsWith('http://')) {
     try {
-      const parsed = new URL(sandboxBaseUrl);
-      return `${parsed.origin}/_sandbox/oauth/token`;
+      return new URL(sandboxBaseUrl).origin;
     } catch {
       // fall back below
     }
   }
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787';
-  return `${origin}/_sandbox/oauth/token`;
+  return typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8787';
 }
 
 export function AuthVaultModal({
@@ -62,16 +63,26 @@ export function AuthVaultModal({
   const [secretVal, setSecretVal] = useState('');
   const [secretHosts, setSecretHosts] = useState('api.stripe.com, 127.0.0.1');
   const [secretDesc, setSecretDesc] = useState('');
+  const [newRecipient, setNewRecipient] = useState('');
 
   // OAuth 2.0 state
   const [profiles, setProfiles] = useState<TokenMeta[]>([]);
   const [oauthGrant, setOauthGrant] = useState<'client_credentials' | 'refresh_token'>('client_credentials');
-  const [oauthTokenUrl, setOauthTokenUrl] = useState(() => deriveSandboxOAuthUrl(sandboxBaseUrl));
+  const [oauthTokenUrl, setOauthTokenUrl] = useState(
+    () => `${deriveSandboxOrigin(sandboxBaseUrl)}/_sandbox/oauth/token`,
+  );
   const [oauthClientId, setOauthClientId] = useState('recon-demo');
   const [oauthClientSecret, setOauthClientSecret] = useState('recon-demo-secret');
   const [oauthScope, setOauthScope] = useState('read:students');
   const [oauthProfile, setOauthProfile] = useState('sandbox-demo');
   const [oauthHosts, setOauthHosts] = useState('127.0.0.1, localhost');
+  const [pkceAuthUrl, setPkceAuthUrl] = useState(
+    () => `${deriveSandboxOrigin(sandboxBaseUrl)}/_sandbox/oauth/authorize`,
+  );
+  const [pkceClientId, setPkceClientId] = useState('recon-pkce-ui');
+  const [pkceProfile, setPkceProfile] = useState('sandbox-pkce');
+  const [pkcePending, setPkcePending] = useState<PkceStartResponse | null>(null);
+  const [pkcePollState, setPkcePollState] = useState<string | null>(null);
 
   // Signing preview state
   const [signScheme, setSignScheme] = useState<'aws_sigv4' | 'hmac'>('aws_sigv4');
@@ -211,6 +222,77 @@ export function AuthVaultModal({
     try {
       await reconApi.oauth2Evict(profile);
       await refreshAll();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddRecipient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRecipient.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await reconApi.vaultAddRecipient(newRecipient.trim());
+      setVaultStatus(res.status);
+      setEntries(res.entries);
+      setNewRecipient('');
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !pkcePending) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void reconApi
+        .oauth2PkceStatus(pkcePending.session_id)
+        .then((st) => {
+          if (!active) return;
+          setPkcePollState(st.state);
+          if (st.state === 'completed') {
+            setPkcePending(null);
+            void refreshAll();
+          } else if (st.state === 'failed') {
+            setPkcePending(null);
+            setError(st.error ?? 'PKCE browser loopback login failed');
+          }
+        })
+        .catch(() => {});
+    }, 300);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [open, pkcePending, refreshAll]);
+
+  const handleStartPkce = async () => {
+    setBusy(true);
+    setError(null);
+    setPkcePollState(null);
+    try {
+      const hosts = oauthHosts
+        .split(',')
+        .map((h) => h.trim())
+        .filter(Boolean);
+      const res = await reconApi.oauth2PkceStart({
+        auth_url: pkceAuthUrl.trim(),
+        token_url: oauthTokenUrl.trim(),
+        client_id: pkceClientId.trim(),
+        scope: oauthScope.trim() || null,
+        profile: pkceProfile.trim() || null,
+        allowed_hosts: hosts,
+        use_pkce: true,
+        env: activeEnv,
+      });
+      setPkcePending(res);
+      setPkcePollState('pending');
+      window.open(res.authorize_url, '_blank', 'width=520,height=640');
     } catch (e) {
       setError(String(e));
     } finally {
@@ -585,6 +667,63 @@ export function AuthVaultModal({
                       </div>
                     )}
                   </div>
+
+                  {/* Team Recipients */}
+                  <div
+                    className="rounded border p-3 space-y-2.5"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-medium">
+                        <Users className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                        Team Recipients ({vaultStatus.recipients.length})
+                      </span>
+                      <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        Re-encrypts <code className="mono">.recon.secrets.age</code>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {vaultStatus.recipients.map((rec) => (
+                        <span
+                          key={rec}
+                          className="mono rounded border px-2 py-0.5 text-[10.5px]"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                          title={rec}
+                        >
+                          {rec.length > 26 ? `${rec.slice(0, 14)}…${rec.slice(-8)}` : rec}
+                        </span>
+                      ))}
+                    </div>
+                    <form onSubmit={(e) => void handleAddRecipient(e)} className="flex gap-2">
+                      <input
+                        value={newRecipient}
+                        onChange={(e) => setNewRecipient(e.target.value)}
+                        placeholder="Paste teammate public key (age1...)"
+                        className="mono flex-1 rounded border px-2.5 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="inline-flex items-center gap-1 rounded border px-3 py-1.5 text-[11.5px] font-medium cursor-pointer disabled:opacity-60"
+                        style={{
+                          background: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add Recipient</span>
+                      </button>
+                    </form>
+                  </div>
                 </>
               )}
             </>
@@ -763,6 +902,84 @@ export function AuthVaultModal({
                     ))}
                   </div>
                 )}
+              </div>
+
+              {/* Interactive Browser Loopback PKCE Login */}
+              <div
+                className="rounded border p-3 space-y-2.5"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[12px] font-medium">
+                    Interactive PKCE Login (Browser Loopback)
+                  </span>
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    RFC 7636 S256 · Ephemeral 127.0.0.1 callback
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    value={pkceAuthUrl}
+                    onChange={(e) => setPkceAuthUrl(e.target.value)}
+                    placeholder="Authorization URL"
+                    className="mono sm:col-span-2 rounded border px-2.5 py-1.5 outline-none"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  />
+                  <input
+                    value={pkceProfile}
+                    onChange={(e) => setPkceProfile(e.target.value)}
+                    placeholder="Profile name"
+                    className="mono rounded border px-2.5 py-1.5 outline-none"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <input
+                    value={pkceClientId}
+                    onChange={(e) => setPkceClientId(e.target.value)}
+                    placeholder="PKCE Client ID"
+                    className="mono w-48 rounded border px-2.5 py-1.5 outline-none"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  />
+                  <div className="flex items-center gap-2">
+                    {pkcePending && (
+                      <a
+                        href={pkcePending.authorize_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-[11.5px]"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--airlock)',
+                        }}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>Open Authorize URL</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleStartPkce()}
+                      className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-[12px] font-medium text-white cursor-pointer disabled:opacity-60"
+                      style={{ background: 'var(--accent)' }}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>
+                        {pkcePollState === 'pending' ? 'Waiting for Callback…' : 'Start PKCE Login'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
               </div>
             </>
           )}

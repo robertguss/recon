@@ -2,7 +2,7 @@ use crate::error::{CoreError, Result};
 use crate::importers::ImportBundle;
 use crate::model::{
     ApiKeyLocation, AuthConfig, BodySpec, EnvValue, EnvironmentSpec, HttpMethod, KeyValue,
-    MultipartPart, RequestSpec,
+    MultipartPart, OAuth2Grant, RequestSpec,
 };
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -131,6 +131,7 @@ fn walk_items(items: &[Value], folder: Option<&str>, requests: &mut Vec<RequestS
             let headers = extract_kv_array(req_val.get("header"));
             let auth = extract_auth(req_val.get("auth"));
             let body = extract_body(req_val.get("body"));
+            let (pre_script, post_script) = extract_postman_events(item.get("event"));
             let idx = requests.len();
             requests.push(RequestSpec {
                 id: format!("pm-{idx}"),
@@ -143,6 +144,8 @@ fn walk_items(items: &[Value], folder: Option<&str>, requests: &mut Vec<RequestS
                 headers,
                 auth,
                 body,
+                pre_script,
+                post_script,
                 ..RequestSpec::default()
             });
         }
@@ -220,8 +223,154 @@ fn extract_auth(val: Option<&Value>) -> AuthConfig {
                 location: loc,
             }
         }
+        Some("awsv4") => {
+            let arr = auth.get("awsv4");
+            AuthConfig::AwsSigV4 {
+                access_key_id: find_auth_kv(arr, "accessKey").unwrap_or_default(),
+                secret_access_key: find_auth_kv(arr, "secretKey").unwrap_or_default(),
+                session_token: find_auth_kv(arr, "sessionToken").filter(|s| !s.is_empty()),
+                region: find_auth_kv(arr, "region").unwrap_or_else(|| "us-east-1".into()),
+                service: find_auth_kv(arr, "service").unwrap_or_else(|| "execute-api".into()),
+            }
+        }
+        Some("oauth2") => {
+            let arr = auth.get("oauth2");
+            let grant = match find_auth_kv(arr, "grant_type").as_deref() {
+                Some("authorization_code") | Some("authorization_code_with_pkce") => {
+                    OAuth2Grant::AuthorizationCode
+                }
+                Some("refresh_token") => OAuth2Grant::RefreshToken,
+                _ => OAuth2Grant::ClientCredentials,
+            };
+            AuthConfig::OAuth2 {
+                grant,
+                token_url: find_auth_kv(arr, "accessTokenUrl").unwrap_or_default(),
+                auth_url: find_auth_kv(arr, "authUrl").filter(|s| !s.is_empty()),
+                client_id: find_auth_kv(arr, "clientId").unwrap_or_default(),
+                client_secret: find_auth_kv(arr, "clientSecret").filter(|s| !s.is_empty()),
+                scope: find_auth_kv(arr, "scope").filter(|s| !s.is_empty()),
+                audience: None,
+                profile: None,
+                use_pkce: true,
+            }
+        }
         _ => AuthConfig::None,
     }
+}
+
+fn extract_postman_events(events_val: Option<&Value>) -> (Option<String>, Option<String>) {
+    let Some(events) = events_val.and_then(|v| v.as_array()) else {
+        return (None, None);
+    };
+    let mut pre_lines: Vec<String> = Vec::new();
+    let mut post_lines: Vec<String> = Vec::new();
+    for ev in events {
+        let listen = ev.get("listen").and_then(|l| l.as_str()).unwrap_or("");
+        let Some(exec) = ev
+            .get("script")
+            .and_then(|s| s.get("exec"))
+            .and_then(|e| e.as_array())
+        else {
+            continue;
+        };
+        let raw_lines: Vec<String> = exec
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        if listen == "prerequest" {
+            pre_lines.extend(raw_lines);
+        } else if listen == "test" {
+            post_lines.extend(raw_lines);
+        }
+    }
+    (
+        translate_postman_script(&pre_lines),
+        translate_postman_script(&post_lines),
+    )
+}
+
+fn translate_postman_script(lines: &[String]) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current_label: Option<String> = None;
+
+    for raw in lines {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(label) = extract_pm_test_label(t) {
+            current_label = Some(label);
+            continue;
+        }
+        if current_label.is_some() && (t == "});" || t == "}" || t == "}") {
+            current_label = None;
+            continue;
+        }
+        if let Some((k, v)) = extract_pm_env_set(t) {
+            out.push(format!("env_set({k}, {v});"));
+            continue;
+        }
+        if let Some(code) = extract_pm_status_check(t) {
+            let label = current_label
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("status == {code}"));
+            let escaped_label = label.replace('"', "\\\"");
+            out.push(format!(
+                "expect(res.status == {code}, \"{escaped_label}\");"
+            ));
+            continue;
+        }
+        if let Some(inner) = t
+            .strip_prefix("console.log(")
+            .and_then(|r| r.strip_suffix(");").or_else(|| r.strip_suffix(')')))
+        {
+            out.push(format!("log({});", inner.replace('\'', "\"")));
+            continue;
+        }
+        out.push(format!("// [postman] {t}"));
+    }
+
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
+fn extract_pm_test_label(t: &str) -> Option<String> {
+    let rest = t.strip_prefix("pm.test(")?.trim_start();
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let after_open = &rest[1..];
+    let end = after_open.find(quote)?;
+    Some(after_open[..end].to_string())
+}
+
+fn extract_pm_env_set(t: &str) -> Option<(String, String)> {
+    for prefix in [
+        "pm.environment.set(",
+        "pm.variables.set(",
+        "pm.collectionVariables.set(",
+        "pm.globals.set(",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let inner = rest.trim_end_matches(';').trim_end_matches(')').trim();
+            if let Some((k, v)) = inner.split_once(',') {
+                let norm_k = k.trim().replace('\'', "\"");
+                let norm_v = v.trim().replace('\'', "\"");
+                return Some((norm_k, norm_v));
+            }
+        }
+    }
+    None
+}
+
+fn extract_pm_status_check(t: &str) -> Option<u16> {
+    if let Some(rest) = t.strip_prefix("pm.response.to.have.status(") {
+        let num = rest.trim_end_matches(';').trim_end_matches(')').trim();
+        return num.parse::<u16>().ok();
+    }
+    if let Some(rest) = t.strip_prefix("pm.expect(pm.response.code).to.eql(") {
+        let num = rest.trim_end_matches(';').trim_end_matches(')').trim();
+        return num.parse::<u16>().ok();
+    }
+    None
 }
 
 fn find_auth_kv(arr: Option<&Value>, target: &str) -> Option<String> {
@@ -296,5 +445,58 @@ fn classify_env_var(key: &str, val: &str) -> EnvValue {
         EnvValue::secret(val, key, Vec::new())
     } else {
         EnvValue::Plain(val.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translates_awsv4_oauth2_and_pm_scripts() {
+        let collection = r#"{
+            "info": { "name": "PM Phase6" },
+            "item": [
+                {
+                    "name": "IAM Check",
+                    "event": [
+                        {
+                            "listen": "prerequest",
+                            "script": { "exec": ["pm.environment.set('trace_id', 'abc');", "console.log('prep');"] }
+                        },
+                        {
+                            "listen": "test",
+                            "script": { "exec": ["pm.test(\"Status is 200\", function () {", "pm.response.to.have.status(200);", "});"] }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "url": "https://iam.amazonaws.com/?Action=ListUsers",
+                        "auth": {
+                            "type": "awsv4",
+                            "awsv4": [
+                                { "key": "accessKey", "value": "AKIDEXAMPLE" },
+                                { "key": "secretKey", "value": "SECRETEXAMPLE" },
+                                { "key": "region", "value": "us-east-1" },
+                                { "key": "service", "value": "iam" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        let bundle = parse_postman(collection).unwrap();
+        assert_eq!(bundle.requests.len(), 1);
+        let req = &bundle.requests[0];
+        assert!(matches!(req.auth, AuthConfig::AwsSigV4 { .. }));
+        assert_eq!(
+            req.pre_script.as_deref(),
+            Some("env_set(\"trace_id\", \"abc\");\nlog(\"prep\");")
+        );
+        assert_eq!(
+            req.post_script.as_deref(),
+            Some("expect(res.status == 200, \"Status is 200\");")
+        );
     }
 }

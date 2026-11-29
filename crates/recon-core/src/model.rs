@@ -361,6 +361,12 @@ pub struct RequestSpec {
     /// Body payload.
     #[serde(default)]
     pub body: BodySpec,
+    /// Optional sandboxed Rhai pre-request script (`# @pre-script <line>`).
+    #[serde(default)]
+    pub pre_script: Option<String>,
+    /// Optional sandboxed Rhai post-response script (`# @post-script <line>`).
+    #[serde(default)]
+    pub post_script: Option<String>,
     /// Post-response assertions.
     #[serde(default)]
     pub assertions: Vec<AssertionSpec>,
@@ -393,6 +399,8 @@ impl Default for RequestSpec {
             headers: Vec::new(),
             auth: AuthConfig::None,
             body: BodySpec::None,
+            pre_script: None,
+            post_script: None,
             assertions: Vec::new(),
             taint_scopes: Vec::new(),
             timeout_ms: default_timeout_ms(),

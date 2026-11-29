@@ -16,6 +16,10 @@ pub enum ProtoError {
     #[error(transparent)]
     Firewall(#[from] recon_airlock::AirlockError),
 
+    /// Authentication, secret provider, or cryptographic signing error.
+    #[error(transparent)]
+    Auth(#[from] recon_auth::AuthError),
+
     /// Core template, auth, or JSONPath error.
     #[error(transparent)]
     Core(#[from] recon_core::CoreError),

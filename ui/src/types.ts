@@ -92,6 +92,8 @@ export interface RequestSpec {
   headers: KeyValue[];
   auth: AuthConfig;
   body: BodySpec;
+  pre_script?: string | null;
+  post_script?: string | null;
   assertions: AssertionSpec[];
   taint_scopes: string[];
   timeout_ms: number;
@@ -422,6 +424,8 @@ export interface SendResult {
     diff: SemanticDiff;
   } | null;
   jwts: DecodedJwt[];
+  script_logs?: string[];
+  captured_vars?: Record<string, string>;
 }
 
 export interface TwinApiResponse {
@@ -814,4 +818,19 @@ export interface SignaturePreview {
   headers: HeaderEntry[];
   credential_scope: string;
   canonical_preview: string;
+}
+
+export interface PkceStartResponse {
+  session_id: string;
+  authorize_url: string;
+  redirect_uri: string;
+}
+
+export interface PkceStatusResponse {
+  session_id: string;
+  state: 'pending' | 'completed' | 'failed';
+  authorize_url: string;
+  redirect_uri: string;
+  token?: TokenMeta | null;
+  error?: string | null;
 }

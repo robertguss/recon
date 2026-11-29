@@ -27,3 +27,28 @@ pub use ws_client::{
     WsDirection, WsExchangeConfig, WsExchangeReport, WsFrame, WsSession, connect_ws_session,
     execute_ws_exchange,
 };
+
+pub(crate) async fn prepare_proto_request(
+    workspace_root: Option<&std::path::Path>,
+    req: &recon_core::RequestSpec,
+    env: Option<&recon_core::EnvironmentSpec>,
+    wire: Option<&recon_wire::WireClient>,
+) -> Result<(recon_core::ResolvedRequest, Vec<recon_core::TaintSpan>)> {
+    if let Some(root) = workspace_root {
+        let owned_wire;
+        let wire_ref = match wire {
+            Some(w) => w,
+            None => {
+                owned_wire = recon_wire::WireClient::new(recon_wire::WireClientConfig::default());
+                &owned_wire
+            }
+        };
+        match Box::pin(recon_auth::prepare_request(root, req, env, wire_ref, None)).await {
+            Ok(res) => Ok(res),
+            Err(recon_auth::AuthError::Firewall(fw)) => Err(ProtoError::Firewall(fw)),
+            Err(other) => Err(ProtoError::Auth(other)),
+        }
+    } else {
+        Ok(recon_core::template::resolve_request(req, env, None)?)
+    }
+}

@@ -5,7 +5,7 @@ use recon_airlock::{
     ComplianceReceipt, MaskConfig, MaskEngine, inspect_outbound, scrub_response_for_ai,
     scrub_text_secrets,
 };
-use recon_core::{EnvironmentSpec, HeaderEntry, KeyValue, RequestSpec, TaintSpan, template};
+use recon_core::{EnvironmentSpec, HeaderEntry, KeyValue, RequestSpec, TaintSpan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -94,6 +94,7 @@ pub struct SseStreamReport {
 /// Streams an HTTP/1.1 or HTTP/2 `text/event-stream` response incrementally through the
 /// Outbound Secret Firewall, computing TTFT, tokens/sec, assembled AI text, and Airlock receipt.
 pub async fn stream_sse(
+    workspace_root: Option<&std::path::Path>,
     req: &RequestSpec,
     env: Option<&EnvironmentSpec>,
     config: &SseRequestConfig,
@@ -111,7 +112,8 @@ pub async fn stream_sse(
             .push(KeyValue::new("Accept", "text/event-stream"));
     }
 
-    let (resolved, taints) = template::resolve_request(&effective_req, env, None)?;
+    let (resolved, taints) =
+        crate::prepare_proto_request(workspace_root, &effective_req, env, None).await?;
     let cleared = inspect_outbound(resolved.clone(), taints.clone())?;
     let wire_req = cleared.into_parts().0;
     let safe_url = scrub_text_secrets(&wire_req.url, &taints).0;

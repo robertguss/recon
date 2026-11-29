@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
@@ -13,9 +13,10 @@ use recon_airlock::{
     AirlockError, inspect_outbound, override_once, scrub_response_for_ai, scrub_text_secrets,
 };
 use recon_auth::{
-    AuthError, AwsSigV4Input, HmacInput, OAuth2TokenParams, TokenStore, acquire_client_credentials,
-    init_vault, prepare_request, refresh_cached_token, sign_aws_sigv4, sign_hmac,
-    vault_delete_secret, vault_list_metadata, vault_set_secret, vault_status,
+    AuthError, AwsSigV4Input, HmacInput, OAuth2TokenParams, TokenMeta, TokenStore,
+    acquire_client_credentials, init_vault, prepare_request, refresh_cached_token, sign_aws_sigv4,
+    sign_hmac, start_pkce_auth_flow, vault_add_recipient, vault_delete_secret, vault_list_metadata,
+    vault_set_secret, vault_status,
 };
 use recon_contracts::{
     BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
@@ -46,7 +47,9 @@ use recon_proxy::{
 use recon_scan::{
     ScanReport, SourceLocation, paths_match, scan_repository, sync_scan_to_workspace,
 };
-use serde::Deserialize;
+use recon_script::{PostScriptResponse, run_post_script, run_pre_script};
+use recon_wire::{WireClient, WireClientConfig};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -333,12 +336,37 @@ pub async fn send_request(
         .unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
+    let mut effective_req = payload.request.clone();
+    let mut merged_overrides = payload.overrides.clone().unwrap_or_default();
+    let mut script_logs: Vec<String> = Vec::new();
+    if let Some(pre) = effective_req
+        .pre_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let pre_res = run_pre_script(pre, env, Some(&merged_overrides))
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        merged_overrides.extend(pre_res.overrides);
+        for kv in pre_res.extra_headers {
+            effective_req
+                .headers
+                .retain(|h| !h.key.eq_ignore_ascii_case(&kv.key));
+            effective_req.headers.push(kv);
+        }
+        for kv in pre_res.extra_query {
+            effective_req.query.retain(|q| q.key != kv.key);
+            effective_req.query.push(kv);
+        }
+        script_logs.extend(pre_res.logs);
+    }
+
+    let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
     let (resolved, taints) = Box::pin(prepare_request(
         &state.workspace_root,
-        &payload.request,
+        &effective_req,
         env,
         &state.wire,
-        payload.overrides.as_ref(),
+        overrides_opt,
     ))
     .await
     .map_err(map_auth_err)?;
@@ -356,11 +384,40 @@ pub async fn send_request(
         Err(other) => return Err(ApiError::BadRequest(other.to_string())),
     };
 
-    let wire_resp = state
+    let mut wire_resp = state
         .wire
-        .send(cleared, &payload.request.assertions)
+        .send(cleared, &effective_req.assertions)
         .await
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    let mut captured_vars: HashMap<String, String> = HashMap::new();
+    if let Some(post) = effective_req
+        .post_script
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let post_res = run_post_script(
+            post,
+            &PostScriptResponse {
+                status: wire_resp.status,
+                body: &wire_resp.body_text,
+                headers: &wire_resp.headers,
+                latency_ms: wire_resp.waterfall.total_ms,
+            },
+            env,
+            overrides_opt,
+        )
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        wire_resp.assertions.extend(post_res.assertions);
+        script_logs.extend(post_res.logs);
+        for (k, v) in post_res.captured_vars {
+            captured_vars.insert(k, scrub_text_secrets(&v, &taints).0);
+        }
+    }
+    let script_logs_safe: Vec<String> = script_logs
+        .into_iter()
+        .map(|l| scrub_text_secrets(&l, &taints).0)
+        .collect();
 
     let airlocked = scrub_response_for_ai(
         &wire_resp.headers,
@@ -456,6 +513,8 @@ pub async fn send_request(
         "redirects": wire_resp.redirects,
         "diff_vs_prev": diff_vs_prev,
         "jwts": jwts,
+        "script_logs": script_logs_safe,
+        "captured_vars": captured_vars,
     })))
 }
 
@@ -1596,6 +1655,7 @@ pub async fn sse_stream_handler(
     let env = ws.environment(Some(&env_name));
 
     match Box::pin(stream_sse(
+        Some(&state.workspace_root),
         &payload.request,
         env,
         &payload.config,
@@ -1649,6 +1709,7 @@ pub async fn ws_connect_handler(
     };
 
     let session = match Box::pin(connect_ws_session(
+        Some(&state.workspace_root),
         &req_spec,
         env,
         payload.airlock,
@@ -1753,6 +1814,7 @@ pub async fn graphql_run_handler(
     let env = ws.environment(Some(&env_name));
 
     match Box::pin(execute_graphql(
+        Some(&state.workspace_root),
         &payload.request,
         env,
         &state.wire,
@@ -1791,6 +1853,7 @@ pub async fn graphql_introspect_handler(
     let env = ws.environment(Some(&env_name));
 
     match Box::pin(introspect_graphql(
+        Some(&state.workspace_root),
         &payload.url,
         &payload.headers,
         &payload.auth,
@@ -1866,6 +1929,7 @@ pub async fn grpc_call_handler(
         .collect();
 
     match Box::pin(invoke_grpc(
+        Some(&state.workspace_root),
         &payload.call,
         env,
         &state.mask_engine,
@@ -2467,4 +2531,175 @@ pub async fn sandbox_oauth_token(body: String) -> (StatusCode, Json<Value>) {
             "scope": scope
         })),
     )
+}
+
+#[derive(Deserialize)]
+pub struct VaultAddRecipientBody {
+    pub recipient: String,
+}
+
+pub async fn vault_add_recipient_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<VaultAddRecipientBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let status = vault_add_recipient(&state.workspace_root, &payload.recipient)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let entries = vault_list_metadata(&state.workspace_root).unwrap_or_default();
+    Ok(Json(json!({ "status": status, "entries": entries })))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PkceSessionRecord {
+    pub session_id: String,
+    pub state: String,
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub token: Option<TokenMeta>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OAuth2PkceStartBody {
+    pub auth_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    pub use_pkce: bool,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default = "default_pkce_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_pkce_timeout_secs() -> u64 {
+    180
+}
+
+pub async fn oauth2_pkce_start_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<OAuth2PkceStartBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload
+        .env
+        .clone()
+        .unwrap_or_else(|| ws.config.default_env.clone());
+    let env_owned = ws.environment(Some(&env_name)).cloned();
+
+    let params = OAuth2TokenParams {
+        token_url: payload.token_url,
+        auth_url: Some(payload.auth_url),
+        client_id: payload.client_id,
+        client_secret: payload.client_secret,
+        scope: payload.scope,
+        audience: payload.audience,
+        profile: payload.profile,
+        allowed_hosts: payload.allowed_hosts,
+        use_pkce: payload.use_pkce,
+    };
+
+    let session = start_pkce_auth_flow(params).await.map_err(map_auth_err)?;
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
+    let authorize_url = session.authorize_url.clone();
+    let redirect_uri = session.redirect_uri.clone();
+
+    let record = PkceSessionRecord {
+        session_id: session_id.clone(),
+        state: "pending".to_string(),
+        authorize_url: authorize_url.clone(),
+        redirect_uri: redirect_uri.clone(),
+        token: None,
+        error: None,
+    };
+    state
+        .pkce_sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), record);
+
+    let sessions_map = state.pkce_sessions.clone();
+    let ws_root = state.workspace_root.clone();
+    let sid = session_id.clone();
+    let timeout_secs = payload.timeout_secs.clamp(5, 600);
+    tokio::spawn(async move {
+        let wire = WireClient::new(WireClientConfig::default());
+        let outcome =
+            Box::pin(session.wait_for_callback(&ws_root, &wire, env_owned.as_ref(), timeout_secs))
+                .await;
+        let mut guard = sessions_map.lock().await;
+        if let Some(entry) = guard.get_mut(&sid) {
+            match outcome {
+                Ok(meta) => {
+                    entry.state = "completed".to_string();
+                    entry.token = Some(meta);
+                }
+                Err(err) => {
+                    entry.state = "failed".to_string();
+                    entry.error = Some(err.to_string());
+                }
+            }
+        }
+    });
+
+    Ok(Json(json!({
+        "session_id": session_id,
+        "authorize_url": authorize_url,
+        "redirect_uri": redirect_uri
+    })))
+}
+
+pub async fn oauth2_pkce_status_handler(
+    State(state): State<ServerState>,
+    AxumPath(session_id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let guard = state.pkce_sessions.lock().await;
+    let Some(record) = guard.get(&session_id) else {
+        return Err(ApiError::NotFound(format!(
+            "PKCE session `{session_id}` not found"
+        )));
+    };
+    Ok(Json(json!(record)))
+}
+
+/// Offline OAuth 2.0 authorization endpoint (`/_sandbox/oauth/authorize`) validating loopback
+/// `redirect_uri` targets before redirecting back with `?code=recon_sandbox_code&state=...`.
+pub async fn sandbox_oauth_authorize(
+    Query(params): Query<HashMap<String, String>>,
+) -> std::result::Result<Redirect, ApiError> {
+    let raw_redirect = params
+        .get("redirect_uri")
+        .ok_or_else(|| ApiError::BadRequest("missing `redirect_uri`".to_string()))?;
+    let mut target = url::Url::parse(raw_redirect)
+        .map_err(|e| ApiError::BadRequest(format!("invalid `redirect_uri`: {e}")))?;
+    let host_ok = target
+        .host_str()
+        .is_some_and(|h| h == "127.0.0.1" || h == "localhost");
+    if target.scheme() != "http" || !host_ok {
+        return Err(ApiError::BadRequest(
+            "sandbox authorize only permits http://127.0.0.1 or http://localhost redirect_uri"
+                .to_string(),
+        ));
+    }
+    {
+        let mut qp = target.query_pairs_mut();
+        qp.append_pair("code", "recon_sandbox_code");
+        if let Some(st) = params.get("state") {
+            qp.append_pair("state", st);
+        }
+    }
+    Ok(Redirect::to(target.as_str()))
 }

@@ -3,7 +3,7 @@ use recon_airlock::{
     ComplianceReceipt, MaskConfig, MaskEngine, inspect_outbound, scrub_response_for_ai,
 };
 use recon_core::{
-    AuthConfig, BodySpec, EnvironmentSpec, HeaderEntry, HttpMethod, KeyValue, RequestSpec, template,
+    AuthConfig, BodySpec, EnvironmentSpec, HeaderEntry, HttpMethod, KeyValue, RequestSpec,
 };
 use recon_wire::WireClient;
 use serde::{Deserialize, Serialize};
@@ -188,6 +188,7 @@ pub fn query_is_mutation(query: &str) -> bool {
 /// Executes a GraphQL query/mutation over [`WireClient`], enforcing Outbound Secret Firewall clearance
 /// and optional `maskkeel` Airlock scrubbing across partial `data` + `errors`.
 pub async fn execute_graphql(
+    workspace_root: Option<&std::path::Path>,
     gql: &GraphQlRequest,
     env: Option<&EnvironmentSpec>,
     wire: &WireClient,
@@ -223,7 +224,8 @@ pub async fn execute_graphql(
         ..RequestSpec::default()
     };
 
-    let (resolved, taints) = template::resolve_request(&req_spec, env, None)?;
+    let (resolved, taints) =
+        crate::prepare_proto_request(workspace_root, &req_spec, env, Some(wire)).await?;
     let cleared = inspect_outbound(resolved, taints.clone())?;
     let resp = Box::pin(wire.send(cleared, &[])).await?;
 
@@ -279,6 +281,7 @@ pub async fn execute_graphql(
 
 /// Runs standard GraphQL `__schema` introspection against `url` and parses queries, mutations, and types.
 pub async fn introspect_graphql(
+    workspace_root: Option<&std::path::Path>,
     url: &str,
     headers: &[KeyValue],
     auth: &AuthConfig,
@@ -298,6 +301,7 @@ pub async fn introspect_graphql(
 
     let noop_engine = MaskEngine::new("introspect", None, 0);
     let resp = Box::pin(execute_graphql(
+        workspace_root,
         &gql,
         env,
         wire,

@@ -43,6 +43,7 @@ use recon_proxy::{
     start_shadow_proxy,
 };
 use recon_scan::{SourceLocation, paths_match, scan_repository, sync_scan_to_workspace};
+use recon_script::{PostScriptResponse, run_post_script, run_pre_script};
 use recon_wire::{WireClient, WireClientConfig};
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1056,7 +1057,7 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
         .unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
-    let req = if let Some(saved) = ws.find_request(&args.target) {
+    let mut req = if let Some(saved) = ws.find_request(&args.target) {
         saved.clone()
     } else if args.target.starts_with("http://") || args.target.starts_with("https://") {
         RequestSpec {
@@ -1079,14 +1080,32 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
         return Ok(ExitCode::from(2));
     };
 
-    let wire = WireClient::new(WireClientConfig::default());
-    let (resolved, taints) = match Box::pin(prepare_request(root, &req, env, &wire, None)).await {
-        Ok(res) => res,
-        Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
-            return Ok(emit_firewall_blocked(fmt, &violations));
+    let mut merged_overrides = std::collections::HashMap::new();
+    let mut script_logs: Vec<String> = Vec::new();
+    if let Some(pre) = req.pre_script.as_deref().filter(|s| !s.trim().is_empty()) {
+        let pre_res = run_pre_script(pre, env, None)?;
+        merged_overrides.extend(pre_res.overrides);
+        for kv in pre_res.extra_headers {
+            req.headers.retain(|h| !h.key.eq_ignore_ascii_case(&kv.key));
+            req.headers.push(kv);
         }
-        Err(other) => return Err(other.into()),
-    };
+        for kv in pre_res.extra_query {
+            req.query.retain(|q| q.key != kv.key);
+            req.query.push(kv);
+        }
+        script_logs.extend(pre_res.logs);
+    }
+
+    let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
+    let wire = WireClient::new(WireClientConfig::default());
+    let (resolved, taints) =
+        match Box::pin(prepare_request(root, &req, env, &wire, overrides_opt)).await {
+            Ok(res) => res,
+            Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+                return Ok(emit_firewall_blocked(fmt, &violations));
+            }
+            Err(other) => return Err(other.into()),
+        };
     let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
         Ok(c) => c,
         Err(AirlockError::FirewallBlocked { violations, .. }) => {
@@ -1095,7 +1114,31 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
         Err(other) => return Err(other.into()),
     };
 
-    let resp = wire.send(cleared, &req.assertions).await?;
+    let mut resp = wire.send(cleared, &req.assertions).await?;
+    let mut captured_vars: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(post) = req.post_script.as_deref().filter(|s| !s.trim().is_empty()) {
+        let post_res = run_post_script(
+            post,
+            &PostScriptResponse {
+                status: resp.status,
+                body: &resp.body_text,
+                headers: &resp.headers,
+                latency_ms: resp.waterfall.total_ms,
+            },
+            env,
+            overrides_opt,
+        )?;
+        resp.assertions.extend(post_res.assertions);
+        script_logs.extend(post_res.logs);
+        for (k, v) in post_res.captured_vars {
+            captured_vars.insert(k, scrub_text_secrets(&v, &taints).0);
+        }
+    }
+    let script_logs_safe: Vec<String> = script_logs
+        .into_iter()
+        .map(|l| scrub_text_secrets(&l, &taints).0)
+        .collect();
 
     let mask_cfg = load_mask_config(&ws);
     let engine = MaskEngine::new(
@@ -1169,6 +1212,8 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
                     "wire_bytes": resp.wire_bytes,
                     "decoded_bytes": resp.decoded_bytes,
                     "assertions": resp.assertions,
+                    "script_logs": script_logs_safe,
+                    "captured_vars": captured_vars,
                     "body": display_body,
                     "compliance_receipt": airlocked.receipt,
                 }))?
@@ -1191,6 +1236,9 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
                 } else {
                     println!("  {} {} ({})", "✗".red(), a.assertion, a.detail);
                 }
+            }
+            for line in &script_logs_safe {
+                println!("  [script] {line}");
             }
             println!("{display_body}");
         }
@@ -1339,13 +1387,42 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
             }
         }
 
-        let (resolved, taints) = match Box::pin(prepare_request(root, req, env, &wire, None)).await
+        let mut effective_req = req.clone();
+        let mut merged_overrides = std::collections::HashMap::new();
+        if let Some(pre) = effective_req
+            .pre_script
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let pre_res = run_pre_script(pre, env, None)?;
+            merged_overrides.extend(pre_res.overrides);
+            for kv in pre_res.extra_headers {
+                effective_req
+                    .headers
+                    .retain(|h| !h.key.eq_ignore_ascii_case(&kv.key));
+                effective_req.headers.push(kv);
+            }
+            for kv in pre_res.extra_query {
+                effective_req.query.retain(|q| q.key != kv.key);
+                effective_req.query.push(kv);
+            }
+        }
+        let overrides_opt = (!merged_overrides.is_empty()).then_some(&merged_overrides);
+
+        let (resolved, taints) = match Box::pin(prepare_request(
+            root,
+            &effective_req,
+            env,
+            &wire,
+            overrides_opt,
+        ))
+        .await
         {
             Ok(res) => res,
             Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
                 failed_reqs += 1;
                 results.push(json!({
-                    "request": req.name,
+                    "request": effective_req.name,
                     "passed": false,
                     "error": format!("Firewall blocked {} violation(s)", violations.len())
                 }));
@@ -1358,7 +1435,7 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
             Err(AirlockError::FirewallBlocked { violations, .. }) => {
                 failed_reqs += 1;
                 results.push(json!({
-                    "request": req.name,
+                    "request": effective_req.name,
                     "passed": false,
                     "error": format!("Firewall blocked {} violation(s)", violations.len())
                 }));
@@ -1367,19 +1444,37 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
             Err(other) => return Err(other.into()),
         };
 
-        let resp = wire.send(cleared, &req.assertions).await?;
+        let mut resp = wire.send(cleared, &effective_req.assertions).await?;
+        if let Some(post) = effective_req
+            .post_script
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let post_res = run_post_script(
+                post,
+                &PostScriptResponse {
+                    status: resp.status,
+                    body: &resp.body_text,
+                    headers: &resp.headers,
+                    latency_ms: resp.waterfall.total_ms,
+                },
+                env,
+                overrides_opt,
+            )?;
+            resp.assertions.extend(post_res.assertions);
+        }
         let airlocked = scrub_response_for_ai(
             &resp.headers,
             &resp.body_text,
             &engine,
             &mask_cfg,
             &taints,
-            &req.name,
+            &effective_req.name,
             None,
         );
-        let req_ok = resp.assertions.iter().all(|a| a.passed)
-            && (req.assertions.is_empty() && resp.status < 400
-                || !req.assertions.is_empty() && resp.assertions.iter().all(|a| a.passed));
+        let has_assertions = !resp.assertions.is_empty();
+        let req_ok =
+            resp.assertions.iter().all(|a| a.passed) && (has_assertions || resp.status < 400);
         if req_ok {
             passed_reqs += 1;
         } else {
@@ -2811,7 +2906,7 @@ async fn cmd_sse(root: &Path, salt: &str, args: SseArgs, fmt: OutputFormat) -> R
         airlock: args.airlock,
     };
 
-    let report = match Box::pin(stream_sse(&req, env, &cfg, &engine, &mask_cfg)).await {
+    let report = match Box::pin(stream_sse(Some(root), &req, env, &cfg, &engine, &mask_cfg)).await {
         Ok(r) => r,
         Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
             return Ok(emit_firewall_blocked(fmt, &violations));
@@ -2871,7 +2966,16 @@ async fn cmd_ws(root: &Path, salt: &str, args: WsArgs, fmt: OutputFormat) -> Res
         airlock: args.airlock,
     };
 
-    let report = match Box::pin(execute_ws_exchange(&req, env, &cfg, &engine, &mask_cfg)).await {
+    let report = match Box::pin(execute_ws_exchange(
+        Some(root),
+        &req,
+        env,
+        &cfg,
+        &engine,
+        &mask_cfg,
+    ))
+    .await
+    {
         Ok(r) => r,
         Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
             return Ok(emit_firewall_blocked(fmt, &violations));
@@ -2920,6 +3024,7 @@ async fn cmd_graphql(
 
     if args.introspect {
         let schema = match Box::pin(introspect_graphql(
+            Some(root),
             &args.url,
             &[],
             &AuthConfig::default(),
@@ -2992,7 +3097,16 @@ async fn cmd_graphql(
         airlock: args.airlock,
     };
 
-    let resp = match Box::pin(execute_graphql(&gql_req, env, &wire, &engine, &mask_cfg)).await {
+    let resp = match Box::pin(execute_graphql(
+        Some(root),
+        &gql_req,
+        env,
+        &wire,
+        &engine,
+        &mask_cfg,
+    ))
+    .await
+    {
         Ok(r) => r,
         Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
             return Ok(emit_firewall_blocked(fmt, &violations));
@@ -3100,7 +3214,7 @@ async fn cmd_grpc(root: &Path, salt: &str, args: GrpcArgs, fmt: OutputFormat) ->
         airlock: args.airlock,
     };
 
-    let resp = match Box::pin(invoke_grpc(&call, env, &engine, &mask_cfg)).await {
+    let resp = match Box::pin(invoke_grpc(Some(root), &call, env, &engine, &mask_cfg)).await {
         Ok(r) => r,
         Err(ProtoError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
             return Ok(emit_firewall_blocked(fmt, &violations));

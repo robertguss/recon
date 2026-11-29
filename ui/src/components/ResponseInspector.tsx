@@ -42,6 +42,8 @@ interface ResponseInspectorProps {
   twinResult: TwinApiResponse | null;
   drift: ThreeWayDriftReport | null;
   jwts: DecodedJwt[];
+  scriptLogs?: string[];
+  capturedVars?: Record<string, string>;
   activeTab: ResponseTab;
   onTabChange: (tab: ResponseTab) => void;
   demoBlur: boolean;
@@ -64,6 +66,8 @@ export function ResponseInspector({
   twinResult,
   drift,
   jwts,
+  scriptLogs = [],
+  capturedVars = {},
   activeTab,
   onTabChange,
   demoBlur,
@@ -252,6 +256,36 @@ export function ResponseInspector({
             >
               {a.passed ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
               {a.assertion}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Rhai Script Logs & Captured Variables Ribbon */}
+      {(scriptLogs.length > 0 || Object.keys(capturedVars).length > 0) && (
+        <div
+          className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b text-[11px]"
+          style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
+        >
+          <span className="font-medium" style={{ color: 'var(--accent)' }}>
+            Script Output:
+          </span>
+          {scriptLogs.map((line, i) => (
+            <span
+              key={`log-${i}`}
+              className="mono rounded px-1.5 py-0.5"
+              style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+            >
+              {line}
+            </span>
+          ))}
+          {Object.entries(capturedVars).map(([k, v]) => (
+            <span
+              key={`var-${k}`}
+              className="mono rounded px-1.5 py-0.5"
+              style={{ background: 'var(--airlock-soft)', color: 'var(--airlock)' }}
+            >
+              {k}={v}
             </span>
           ))}
         </div>
