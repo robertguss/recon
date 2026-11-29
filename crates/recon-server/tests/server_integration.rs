@@ -712,5 +712,167 @@ message HelloReply { string message = 1; }
     assert!(grp_res.body_text.contains("demo.Greeter"));
     assert!(grp_res.body_text.contains("SayHello"));
 
+    // Phase 5: Age Encrypted Vault, OAuth2 Sandbox & AWS SigV4 Preview (Zero-Plaintext over HTTP)
+    let token_hdr = recon_core::KeyValue::new("X-Recon-Token", &running.session_token);
+    let vault_init_api = RequestSpec {
+        id: "api-vault-init".to_string(),
+        name: "Vault Init".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/vault/init"),
+        headers: vec![token_hdr.clone()],
+        body: recon_core::BodySpec::Json(json!({ "extra_recipients": [] }).to_string()),
+        ..RequestSpec::default()
+    };
+    let (rvi, tvi) = recon_core::template::resolve_request(&vault_init_api, None, None).unwrap();
+    let vi_res = client
+        .send(recon_airlock::inspect_outbound(rvi, tvi).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(vi_res.status, 200);
+    let vi_json: Value = serde_json::from_str(&vi_res.body_text).unwrap();
+    assert_eq!(vi_json["status"]["initialized"], true);
+    assert_eq!(vi_json["status"]["unlocked"], true);
+
+    let vault_set_api = RequestSpec {
+        id: "api-vault-set".to_string(),
+        name: "Vault Set".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/vault/set"),
+        headers: vec![token_hdr.clone()],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "key": "STRIPE_TEAM_KEY",
+                "value": "sk_test_super_secret_vault_999",
+                "allowed_hosts": ["127.0.0.1"],
+                "allow_query_param": false,
+                "description": "Team key"
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rvs, tvs) = recon_core::template::resolve_request(&vault_set_api, None, None).unwrap();
+    let vs_res = client
+        .send(recon_airlock::inspect_outbound(rvs, tvs).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(vs_res.status, 200);
+    assert!(!vs_res.body_text.contains("sk_test_super_secret_vault_999"));
+    let vs_json: Value = serde_json::from_str(&vs_res.body_text).unwrap();
+    assert_eq!(vs_json["entry"]["key"], "STRIPE_TEAM_KEY");
+    assert_eq!(vs_json["status"]["entry_count"], 1);
+
+    let vault_status_api = RequestSpec {
+        id: "api-vault-status".to_string(),
+        name: "Vault Status".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{base}/api/v1/vault/status"),
+        ..RequestSpec::default()
+    };
+    let (rvst, tvst) =
+        recon_core::template::resolve_request(&vault_status_api, None, None).unwrap();
+    let vst_res = client
+        .send(recon_airlock::inspect_outbound(rvst, tvst).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(vst_res.status, 200);
+    assert!(!vst_res.body_text.contains("sk_test_super_secret_vault_999"));
+    assert!(vst_res.body_text.contains("STRIPE_TEAM_KEY"));
+
+    let oauth_api = RequestSpec {
+        id: "api-oauth-token".to_string(),
+        name: "OAuth2 Sandbox".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/auth/oauth2/token"),
+        headers: vec![token_hdr.clone()],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "grant": "client_credentials",
+                "token_url": format!("{base}/_sandbox/oauth/token"),
+                "client_id": "recon-demo",
+                "client_secret": "secret-demo",
+                "scope": "read:students",
+                "profile": "sandbox-srv",
+                "allowed_hosts": ["127.0.0.1"]
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (roa, toa) = recon_core::template::resolve_request(&oauth_api, None, None).unwrap();
+    let oa_res = client
+        .send(recon_airlock::inspect_outbound(roa, toa).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(oa_res.status, 200, "oauth error: {}", oa_res.body_text);
+    assert!(!oa_res.body_text.contains("recon_sandbox_tok_"));
+    assert!(!oa_res.body_text.contains("recon_sandbox_rt_"));
+    let oa_json: Value = serde_json::from_str(&oa_res.body_text).unwrap();
+    assert_eq!(oa_json["token"]["profile"], "sandbox-srv");
+    assert_eq!(oa_json["token"]["has_refresh_token"], true);
+
+    let oauth_status_api = RequestSpec {
+        id: "api-oauth-status".to_string(),
+        name: "OAuth2 Status".to_string(),
+        method: HttpMethod::Get,
+        url: format!("{base}/api/v1/auth/oauth2/status"),
+        ..RequestSpec::default()
+    };
+    let (roas, toas) =
+        recon_core::template::resolve_request(&oauth_status_api, None, None).unwrap();
+    let oas_res = client
+        .send(recon_airlock::inspect_outbound(roas, toas).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(oas_res.status, 200);
+    assert!(!oas_res.body_text.contains("recon_sandbox_tok_"));
+    assert!(oas_res.body_text.contains("sandbox-srv"));
+
+    let sign_api = RequestSpec {
+        id: "api-sign-preview".to_string(),
+        name: "SigV4 Preview".to_string(),
+        method: HttpMethod::Post,
+        url: format!("{base}/api/v1/auth/sign/preview"),
+        headers: vec![token_hdr.clone()],
+        body: recon_core::BodySpec::Json(
+            json!({
+                "scheme": "aws_sigv4",
+                "method": "GET",
+                "url": "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+                "access_key_id": "AKIDEXAMPLE",
+                "secret": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+                "region": "us-east-1",
+                "service": "iam"
+            })
+            .to_string(),
+        ),
+        ..RequestSpec::default()
+    };
+    let (rsg, tsg) = recon_core::template::resolve_request(&sign_api, None, None).unwrap();
+    let sg_res = client
+        .send(recon_airlock::inspect_outbound(rsg, tsg).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(sg_res.status, 200);
+    assert!(sg_res.body_text.contains("AWS4-HMAC-SHA256"));
+
+    let vault_del_api = RequestSpec {
+        id: "api-vault-del".to_string(),
+        name: "Vault Delete".to_string(),
+        method: HttpMethod::Delete,
+        url: format!("{base}/api/v1/vault/STRIPE_TEAM_KEY"),
+        headers: vec![token_hdr],
+        ..RequestSpec::default()
+    };
+    let (rvd, tvd) = recon_core::template::resolve_request(&vault_del_api, None, None).unwrap();
+    let vd_res = client
+        .send(recon_airlock::inspect_outbound(rvd, tvd).unwrap(), &[])
+        .await
+        .unwrap();
+    assert_eq!(vd_res.status, 200);
+    let vd_json: Value = serde_json::from_str(&vd_res.body_text).unwrap();
+    assert_eq!(vd_json["deleted"], true);
+    assert_eq!(vd_json["status"]["entry_count"], 0);
+
     running.task.abort();
 }

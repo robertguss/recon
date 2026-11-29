@@ -4,6 +4,15 @@ All notable changes to **Recon** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Phase 5 — Auth, Secrets & Age Crypto Vault (`recon-auth`):**
+  - `recon-auth`: Git-committed X25519 Age encrypted team vault (`.recon.secrets.age` + gitignored `.recon/vault.key` / `RECON_AGE_KEY`), multi-recipient keygen/rekeying (`recon vault`), and pluggable secret URI resolution (`age://`, `env://`, `file://`, `op://`, `keychain://`) feeding full `TaintSpan` provenance into Recon's Outbound Secret Firewall.
+  - Pure-Rust **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** signer verified against official AWS test vectors, plus configurable **HMAC-SHA256 / HMAC-SHA512** (`hex` & `base64`) header signing.
+  - Managed **OAuth 2.0 / OIDC** token lifecycle (`client_credentials`, automatic `refresh_token`, and interactive `authorization_code` + `S256` PKCE loopback flow) backed by `.recon/tokens.json` and an offline `/_sandbox/oauth/token` server route.
+  - Strictly **Zero-Plaintext** REST endpoints (`/api/v1/vault/*`, `/api/v1/auth/*`), CLI (`recon vault`, `recon auth`), **21-tool MCP server** (`recon_vault_list`, `recon_auth_status`), **Auth & Secrets Vault** UI modal (`Age Vault`, `OAuth 2.0 / OIDC`, `SigV4 & HMAC` tabs + `⌘K` actions), and expanded Request Composer Auth forms.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

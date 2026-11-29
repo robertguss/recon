@@ -13,11 +13,13 @@ import type {
   GrpcCallRequest,
   GrpcCallResponse,
   GrpcSchemaSummary,
+  HeaderEntry,
   KeyValue,
   LoadConfig,
   LoadReport,
   MockPack,
   MockStatusResponse,
+  OAuth2StatusResponse,
   PaginationConfig,
   PaginationReport,
   RequestSpec,
@@ -28,11 +30,16 @@ import type {
   SemanticDiff,
   SendResult,
   ShadowStatusResponse,
+  SignaturePreview,
   SseRequestConfig,
   SseStreamReport,
   SyncSummary,
   ThreeWayDriftReport,
+  TokenMeta,
   TwinApiResponse,
+  VaultEntryMeta,
+  VaultStatus,
+  VaultStatusResponse,
   WorkspaceSnapshot,
   WsFrame,
   WsStatusResponse,
@@ -334,6 +341,86 @@ export const reconApi = {
     apiFetch<{ response: GrpcCallResponse }>('/api/v1/grpc/call', {
       method: 'POST',
       body: JSON.stringify({ call, env }),
+    }),
+
+  vaultStatus: () => apiFetch<VaultStatusResponse>('/api/v1/vault/status'),
+
+  vaultInit: (extraRecipients: string[] = []) =>
+    apiFetch<VaultStatusResponse>('/api/v1/vault/init', {
+      method: 'POST',
+      body: JSON.stringify({ extra_recipients: extraRecipients }),
+    }),
+
+  vaultSet: (params: {
+    key: string;
+    value: string;
+    allowed_hosts: string[];
+    allow_query_param?: boolean;
+    description?: string | null;
+  }) =>
+    apiFetch<{ entry: VaultEntryMeta; status: VaultStatus }>('/api/v1/vault/set', {
+      method: 'POST',
+      body: JSON.stringify({
+        key: params.key,
+        value: params.value,
+        allowed_hosts: params.allowed_hosts,
+        allow_query_param: Boolean(params.allow_query_param),
+        description: params.description ?? null,
+      }),
+    }),
+
+  vaultDelete: (key: string) =>
+    apiFetch<{ deleted: boolean; status: VaultStatus }>(
+      `/api/v1/vault/${encodeURIComponent(key)}`,
+      { method: 'DELETE' },
+    ),
+
+  oauth2Status: () => apiFetch<OAuth2StatusResponse>('/api/v1/auth/oauth2/status'),
+
+  oauth2AcquireToken: (params: {
+    grant?: 'client_credentials' | 'refresh_token' | 'authorization_code';
+    token_url: string;
+    auth_url?: string | null;
+    client_id: string;
+    client_secret?: string | null;
+    scope?: string | null;
+    audience?: string | null;
+    profile?: string | null;
+    allowed_hosts?: string[];
+    use_pkce?: boolean;
+    env?: string;
+  }) =>
+    apiFetch<{ token: TokenMeta }>('/api/v1/auth/oauth2/token', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+
+  oauth2Evict: (profile: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/api/v1/auth/oauth2/${encodeURIComponent(profile)}`,
+      { method: 'DELETE' },
+    ),
+
+  authSignPreview: (params: {
+    scheme: 'aws_sigv4' | 'hmac';
+    method?: string;
+    url: string;
+    body?: string;
+    headers?: HeaderEntry[];
+    access_key_id?: string | null;
+    secret: string;
+    session_token?: string | null;
+    region?: string | null;
+    service?: string | null;
+    algorithm?: 'sha256' | 'sha512';
+    encoding?: 'hex' | 'base64';
+    header_name?: string | null;
+    timestamp_header?: string | null;
+    payload_template?: string | null;
+  }) =>
+    apiFetch<{ preview: SignaturePreview }>('/api/v1/auth/sign/preview', {
+      method: 'POST',
+      body: JSON.stringify(params),
     }),
 };
 

@@ -255,6 +255,27 @@ pub fn build_router(state: ServerState) -> Router {
         )
         .route("/api/v1/grpc/inspect", post(routes::grpc_inspect_handler))
         .route("/api/v1/grpc/call", post(routes::grpc_call_handler))
+        .route("/api/v1/vault/status", get(routes::vault_status_handler))
+        .route("/api/v1/vault/init", post(routes::vault_init_handler))
+        .route("/api/v1/vault/set", post(routes::vault_set_handler))
+        .route("/api/v1/vault/{key}", delete(routes::vault_delete_handler))
+        .route(
+            "/api/v1/auth/oauth2/status",
+            get(routes::oauth2_status_handler),
+        )
+        .route(
+            "/api/v1/auth/oauth2/token",
+            post(routes::oauth2_token_handler),
+        )
+        .route(
+            "/api/v1/auth/oauth2/{profile}",
+            delete(routes::oauth2_evict_handler),
+        )
+        .route(
+            "/api/v1/auth/sign/preview",
+            post(routes::sign_preview_handler),
+        )
+        .route("/_sandbox/oauth/token", post(routes::sandbox_oauth_token))
         .route("/_sandbox/{env}/v1/students", get(routes::sandbox_students))
         .route(
             "/_sandbox/{env}/v1/students-paged",

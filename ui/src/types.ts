@@ -18,7 +18,36 @@ export type AuthConfig =
   | { kind: 'none' }
   | { kind: 'bearer'; token: string }
   | { kind: 'basic'; username: string; password: string }
-  | { kind: 'api_key'; key: string; value: string; location: 'header' | 'query' };
+  | { kind: 'api_key'; key: string; value: string; location: 'header' | 'query' }
+  | {
+      kind: 'oauth2';
+      grant: 'client_credentials' | 'authorization_code' | 'refresh_token';
+      token_url: string;
+      auth_url?: string | null;
+      client_id: string;
+      client_secret?: string | null;
+      scope?: string | null;
+      audience?: string | null;
+      profile?: string | null;
+      use_pkce: boolean;
+    }
+  | {
+      kind: 'aws_sigv4';
+      access_key_id: string;
+      secret_access_key: string;
+      session_token?: string | null;
+      region: string;
+      service: string;
+    }
+  | {
+      kind: 'hmac';
+      secret: string;
+      algorithm: 'sha256' | 'sha512';
+      header_name: string;
+      timestamp_header?: string | null;
+      payload_template: string;
+      encoding: 'hex' | 'base64';
+    };
 
 export interface MultipartPart {
   name: string;
@@ -732,4 +761,57 @@ export interface GrpcCallResponse {
   response_trailers: HeaderEntry[];
   airlocked: boolean;
   compliance_receipt: ComplianceReceipt;
+}
+
+export interface ProviderAvailability {
+  age_unlocked: boolean;
+  dotenv_present: boolean;
+  op_cli_available: boolean;
+  keychain_tool_available: boolean;
+}
+
+export interface VaultEntryMeta {
+  key: string;
+  allowed_hosts: string[];
+  allow_query_param: boolean;
+  description?: string | null;
+  updated_at_utc: string;
+  value_fingerprint: string;
+}
+
+export interface VaultStatus {
+  initialized: boolean;
+  unlocked: boolean;
+  local_recipient?: string | null;
+  recipients: string[];
+  entry_count: number;
+  providers: ProviderAvailability;
+}
+
+export interface VaultStatusResponse {
+  status: VaultStatus;
+  entries: VaultEntryMeta[];
+}
+
+export interface TokenMeta {
+  profile: string;
+  token_url: string;
+  token_type: string;
+  scope?: string | null;
+  expires_at_utc?: string | null;
+  is_expired: boolean;
+  has_refresh_token: boolean;
+  token_fingerprint: string;
+  allowed_hosts: string[];
+}
+
+export interface OAuth2StatusResponse {
+  profiles: TokenMeta[];
+}
+
+export interface SignaturePreview {
+  scheme: string;
+  headers: HeaderEntry[];
+  credential_scope: string;
+  canonical_preview: string;
 }

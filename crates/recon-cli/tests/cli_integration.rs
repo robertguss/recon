@@ -397,4 +397,94 @@ message HelloRes { string message = 1; }
     let fk_toml = std::fs::read_to_string(&fetchkeel_out).unwrap();
     assert!(fk_toml.contains("[source]"));
     assert!(fk_toml.contains("[[streams]]"));
+
+    // 8. Phase 5: Age encrypted vault + Zero-Plaintext auth status + AWS SigV4 signing preview
+    let mut gi_dir_args = tempdir().unwrap();
+    let d8 = gi_dir_args.path().to_path_buf();
+    let _ = &mut gi_dir_args;
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(&d8)
+        .args(["init"])
+        .assert()
+        .success();
+    let gi_content = std::fs::read_to_string(d8.join(".gitignore")).unwrap();
+    assert!(gi_content.contains(".recon/vault.key"));
+    assert!(gi_content.contains(".recon/tokens.json"));
+
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(&d8)
+        .args(["vault", "init", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"initialized\": true"));
+
+    let set_out = recon_cmd()
+        .args(["--workspace"])
+        .arg(&d8)
+        .args([
+            "vault",
+            "set",
+            "CLI_TEAM_KEY",
+            "super_cli_secret_777",
+            "--host",
+            "api.example.edu",
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let set_str = String::from_utf8(set_out).unwrap();
+    assert!(!set_str.contains("super_cli_secret_777"));
+    assert!(set_str.contains("CLI_TEAM_KEY"));
+
+    let list_out = recon_cmd()
+        .args(["--workspace"])
+        .arg(&d8)
+        .args(["vault", "list", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let list_str = String::from_utf8(list_out).unwrap();
+    assert!(!list_str.contains("super_cli_secret_777"));
+    assert!(list_str.contains("CLI_TEAM_KEY"));
+
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(&d8)
+        .args(["auth", "status", "--format", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("age_unlocked"));
+
+    recon_cmd()
+        .args(["--workspace"])
+        .arg(&d8)
+        .args([
+            "auth",
+            "sign-preview",
+            "--scheme",
+            "aws_sigv4",
+            "--url",
+            "https://iam.amazonaws.com/?Action=ListUsers",
+            "--access-key-id",
+            "AKIDEXAMPLE",
+            "--secret",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "--region",
+            "us-east-1",
+            "--service",
+            "iam",
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("AWS4-HMAC-SHA256"));
 }

@@ -19,6 +19,7 @@ pub mod typegen;
 pub use error::{CoreError, Result};
 pub use model::{
     AgentPolicy, ApiKeyLocation, AssertionResult, AssertionSpec, AuthConfig, BodySpec, EnvValue,
-    EnvironmentSpec, HeaderEntry, HttpMethod, KeyValue, MultipartPart, RequestSpec,
-    ResolvedRequest, ResponseSnapshot, TaintOrigin, TaintSpan, Workspace, WorkspaceConfig,
+    EnvironmentSpec, HeaderEntry, HmacAlgorithm, HmacEncoding, HttpMethod, KeyValue, MultipartPart,
+    OAuth2Grant, RequestSpec, ResolvedRequest, ResponseSnapshot, TaintOrigin, TaintSpan, Workspace,
+    WorkspaceConfig,
 };

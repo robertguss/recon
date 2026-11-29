@@ -1,4 +1,4 @@
-import { Activity, Eye, EyeOff, GitMerge, Import, Moon, Radio, Search, ShieldCheck, Sun } from 'lucide-react';
+import { Activity, Eye, EyeOff, GitMerge, Import, KeyRound, Moon, Radio, Search, ShieldCheck, Sun } from 'lucide-react';
 
 interface TopBarProps {
   workspaceName: string;
@@ -15,6 +15,7 @@ interface TopBarProps {
   onOpenFlows: () => void;
   onOpenStudio: () => void;
   onOpenProtocols: () => void;
+  onOpenVault: () => void;
   studioActive: boolean;
 }
 
@@ -33,6 +34,7 @@ export function TopBar({
   onOpenFlows,
   onOpenStudio,
   onOpenProtocols,
+  onOpenVault,
   studioActive,
 }: TopBarProps) {
   return (
@@ -155,6 +157,21 @@ export function TopBar({
         >
           <Activity className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">Protocols</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenVault}
+          className="flex items-center gap-1.5 rounded px-2 py-1 text-[11.5px] border transition-colors cursor-pointer"
+          style={{
+            background: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-secondary)',
+          }}
+          title="Auth & Secrets Vault: Age Encryption, OAuth 2.0 / OIDC, AWS SigV4 & HMAC"
+        >
+          <KeyRound className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Vault</span>
         </button>
 
         <button

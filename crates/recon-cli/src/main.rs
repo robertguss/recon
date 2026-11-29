@@ -6,6 +6,12 @@ use recon_airlock::{
     AirlockError, MaskConfig, MaskEngine, SecretViolation, inspect_outbound, scrub_response_for_ai,
     scrub_text_secrets,
 };
+use recon_auth::{
+    AuthError, AwsSigV4Input, HmacInput, OAuth2TokenParams, TokenStore, acquire_client_credentials,
+    generate_identity, init_vault, prepare_request, refresh_cached_token,
+    resolve_single_secret_ref, sign_aws_sigv4, sign_hmac, start_pkce_auth_flow,
+    vault_add_recipient, vault_delete_secret, vault_list_metadata, vault_set_secret, vault_status,
+};
 use recon_contracts::{
     BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
     render_capsule_markdown, replay_capsule, serialize_odcs_yaml, validate_json_against_odcs,
@@ -17,8 +23,8 @@ use recon_core::http_file::serialize_http_file;
 use recon_core::importers::{ImportFormat, import_path, import_str};
 use recon_core::typegen::{TypeGenLang, generate_types};
 use recon_core::{
-    AuthConfig, EnvValue, HeaderEntry, HttpMethod, KeyValue, RequestSpec, Workspace,
-    WorkspaceConfig, template,
+    AuthConfig, EnvValue, HeaderEntry, HmacAlgorithm, HmacEncoding, HttpMethod, KeyValue,
+    RequestSpec, Workspace, WorkspaceConfig, template,
 };
 use recon_flight::{ActorKind, FlightQuery, FlightStore, NewRunRecord, RunRecord};
 use recon_lab::{
@@ -130,6 +136,10 @@ enum Commands {
     Graphql(GraphqlArgs),
     /// Inspect .proto schemas (zero protoc) or invoke unary/streaming native HTTP/2 gRPC endpoints.
     Grpc(GrpcArgs),
+    /// Manage the Git-committed Age encrypted team secrets vault (`.recon.secrets.age`).
+    Vault(VaultArgs),
+    /// Inspect auth providers, acquire/refresh OAuth 2.0 (+PKCE) tokens, and preview AWS SigV4 / HMAC signatures.
+    Auth(AuthArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server for AI coding agents.
     Mcp,
     /// Print or install Recon's bundled SKILL.md for AI agents.
@@ -625,6 +635,175 @@ struct GrpcArgs {
     airlock: bool,
 }
 
+#[derive(Args)]
+struct VaultArgs {
+    #[command(subcommand)]
+    action: VaultSubcommand,
+}
+
+#[derive(Subcommand)]
+enum VaultSubcommand {
+    /// Initialize `.recon.secrets.age` and a local X25519 identity at `.recon/vault.key` (gitignored).
+    Init {
+        /// Additional Age public recipient keys (`age1...`, repeatable).
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
+    },
+    /// Generate a fresh Age X25519 identity keypair for a new developer or CI runner.
+    Keygen,
+    /// Encrypt or update a secret inside `.recon.secrets.age` (Zero-Plaintext output).
+    Set {
+        /// Secret key name referenced via `age://<key>`.
+        key: String,
+        /// Plaintext secret value to encrypt into `.recon.secrets.age`.
+        value: String,
+        /// Destination hosts permitted by the Outbound Secret Firewall (repeatable).
+        #[arg(long = "host")]
+        allowed_hosts: Vec<String>,
+        /// Allow injecting this secret into URL query parameters.
+        #[arg(long)]
+        allow_query_param: bool,
+        /// Optional description of what this credential unlocks.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List encrypted vault status, recipients, and entry fingerprints (Zero-Plaintext).
+    List,
+    /// Remove an encrypted entry from `.recon.secrets.age`.
+    Delete {
+        /// Secret key identifier to remove.
+        key: String,
+    },
+    /// Re-encrypt `.recon.secrets.age` with an additional teammate Age public key (`age1...`).
+    AddRecipient {
+        /// Recipient public key string (`age1...`).
+        recipient: String,
+    },
+}
+
+#[derive(Args)]
+struct AuthArgs {
+    #[command(subcommand)]
+    action: AuthSubcommand,
+}
+
+#[derive(Subcommand)]
+enum AuthSubcommand {
+    /// Report secret provider availability and cached OAuth 2.0 token metadata (Zero-Plaintext).
+    Status,
+    /// Acquire or refresh a cached OAuth 2.0 token (`client_credentials` or `refresh_token`).
+    Oauth2Token {
+        /// OAuth 2.0 token endpoint URL.
+        #[arg(long)]
+        token_url: String,
+        /// OAuth 2.0 client identifier.
+        #[arg(long)]
+        client_id: String,
+        /// Optional client secret (`age://`, `env://`, `{{VAR}}` supported).
+        #[arg(long)]
+        client_secret: Option<String>,
+        /// Optional space-separated scope list.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Optional target API audience.
+        #[arg(long)]
+        audience: Option<String>,
+        /// Cached profile identifier in `.recon/tokens.json`.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Permitted outbound API hosts for this token (repeatable).
+        #[arg(long = "host")]
+        allowed_hosts: Vec<String>,
+        /// Refresh the existing cached `refresh_token` instead of requesting `client_credentials`.
+        #[arg(long)]
+        refresh: bool,
+        /// Environment name used when interpolating templates.
+        #[arg(long)]
+        env: Option<String>,
+    },
+    /// Start an interactive OAuth 2.0 Authorization Code (+PKCE) loopback login.
+    Oauth2Login {
+        /// OAuth 2.0 authorization endpoint URL.
+        #[arg(long)]
+        auth_url: String,
+        /// OAuth 2.0 token endpoint URL.
+        #[arg(long)]
+        token_url: String,
+        /// OAuth 2.0 client identifier.
+        #[arg(long)]
+        client_id: String,
+        /// Optional client secret.
+        #[arg(long)]
+        client_secret: Option<String>,
+        /// Optional space-separated scope list.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Optional target API audience.
+        #[arg(long)]
+        audience: Option<String>,
+        /// Cached profile identifier in `.recon/tokens.json`.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Permitted outbound API hosts for this token (repeatable).
+        #[arg(long = "host")]
+        allowed_hosts: Vec<String>,
+        /// Enable PKCE (`S256`).
+        #[arg(long, default_value_t = true)]
+        pkce: bool,
+        /// Callback wait timeout in seconds.
+        #[arg(long, default_value_t = 180)]
+        timeout_secs: u64,
+        /// Environment name used when interpolating templates.
+        #[arg(long)]
+        env: Option<String>,
+    },
+    /// Preview AWS SigV4 or custom HMAC signing headers without making an HTTP call.
+    SignPreview {
+        /// Signing scheme: `aws_sigv4` or `hmac`.
+        #[arg(long, default_value = "aws_sigv4")]
+        scheme: String,
+        /// HTTP method.
+        #[arg(long, default_value = "GET")]
+        method: String,
+        /// Target URL to sign.
+        #[arg(long)]
+        url: String,
+        /// Request body string.
+        #[arg(long, default_value = "")]
+        body: String,
+        /// AWS Access Key ID (for `aws_sigv4`, secret URIs supported).
+        #[arg(long)]
+        access_key_id: Option<String>,
+        /// AWS Secret Access Key or HMAC shared secret (`age://`, `env://` supported).
+        #[arg(long)]
+        secret: String,
+        /// Optional AWS STS session token.
+        #[arg(long)]
+        session_token: Option<String>,
+        /// AWS region (for `aws_sigv4`).
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        /// AWS service slug (for `aws_sigv4`).
+        #[arg(long, default_value = "execute-api")]
+        service: String,
+        /// HMAC digest algorithm (`sha256` or `sha512`).
+        #[arg(long, default_value = "sha256")]
+        algorithm: String,
+        /// HMAC encoding (`hex` or `base64`).
+        #[arg(long, default_value = "hex")]
+        encoding: String,
+        /// Output HMAC header name.
+        #[arg(long, default_value = "X-Signature")]
+        header_name: String,
+        /// Optional timestamp header name for HMAC signing.
+        #[arg(long)]
+        timestamp_header: Option<String>,
+        /// Canonical payload template for HMAC signing.
+        #[arg(long, default_value = "{timestamp}\\n{method}\\n{path}\\n{body}")]
+        payload_template: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -680,6 +859,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Box::pin(cmd_graphql(&cli.workspace, &cli.salt, args, fmt)).await
         }
         Commands::Grpc(args) => Box::pin(cmd_grpc(&cli.workspace, &cli.salt, args, fmt)).await,
+        Commands::Vault(args) => cmd_vault(&cli.workspace, args, fmt),
+        Commands::Auth(args) => Box::pin(cmd_auth(&cli.workspace, args, fmt)).await,
         Commands::Mcp => {
             let ctx = recon_mcp::McpContext::open(cli.workspace, &cli.salt)?;
             Box::pin(recon_mcp::run_stdio(ctx)).await?;
@@ -710,14 +891,25 @@ fn cmd_init(root: &Path, args: InitArgs, fmt: OutputFormat) -> Result<ExitCode> 
     std::fs::write(root.join(".recon.toml"), toml_text)?;
 
     let gitignore_path = root.join(".gitignore");
-    let existing_gi = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
-    if !existing_gi.contains(".recon/flight.db") {
-        let mut next = existing_gi;
-        if !next.is_empty() && !next.ends_with('\n') {
-            next.push('\n');
+    let mut next_gi = std::fs::read_to_string(&gitignore_path).unwrap_or_default();
+    let mut gi_changed = false;
+    for (needle, line) in [
+        (".recon/flight.db", ".recon/flight.db*"),
+        (".recon/secrets.local.toml", ".recon/secrets.local.toml"),
+        (".recon/tokens.json", ".recon/tokens.json"),
+        (".recon/vault.key", ".recon/vault.key"),
+    ] {
+        if !next_gi.contains(needle) {
+            if !next_gi.is_empty() && !next_gi.ends_with('\n') {
+                next_gi.push('\n');
+            }
+            next_gi.push_str(line);
+            next_gi.push('\n');
+            gi_changed = true;
         }
-        next.push_str(".recon/flight.db*\n.recon/secrets.local.toml\n");
-        std::fs::write(gitignore_path, next)?;
+    }
+    if gi_changed {
+        std::fs::write(gitignore_path, next_gi)?;
     }
 
     if args.demo {
@@ -887,31 +1079,22 @@ async fn cmd_send(root: &Path, salt: &str, args: SendArgs, fmt: OutputFormat) ->
         return Ok(ExitCode::from(2));
     };
 
-    let (resolved, taints) = template::resolve_request(&req, env, None)?;
+    let wire = WireClient::new(WireClientConfig::default());
+    let (resolved, taints) = match Box::pin(prepare_request(root, &req, env, &wire, None)).await {
+        Ok(res) => res,
+        Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+            return Ok(emit_firewall_blocked(fmt, &violations));
+        }
+        Err(other) => return Err(other.into()),
+    };
     let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
         Ok(c) => c,
         Err(AirlockError::FirewallBlocked { violations, .. }) => {
-            emit_error(
-                fmt,
-                &ErrorEnvelope {
-                    code: "E_FIREWALL_BLOCKED",
-                    message: violations
-                        .iter()
-                        .map(|v| v.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                    fix_hint:
-                        "Switch to the authorized environment or update secret allowed_hosts."
-                            .to_string(),
-                    retryable: false,
-                },
-            );
-            return Ok(ExitCode::from(1));
+            return Ok(emit_firewall_blocked(fmt, &violations));
         }
         Err(other) => return Err(other.into()),
     };
 
-    let wire = WireClient::new(WireClientConfig::default());
     let resp = wire.send(cleared, &req.assertions).await?;
 
     let mask_cfg = load_mask_config(&ws);
@@ -1032,12 +1215,12 @@ async fn cmd_twin(root: &Path, args: TwinArgs, fmt: OutputFormat) -> Result<Exit
         .environment(Some(&args.env_b))
         .with_context(|| format!("environment `{}` not found", args.env_b))?;
 
-    let (ra, ta) = template::resolve_request(req, Some(ea), None)?;
-    let (rb, tb) = template::resolve_request(req, Some(eb), None)?;
+    let client = WireClient::new(WireClientConfig::default());
+    let (ra, ta) = Box::pin(prepare_request(root, req, Some(ea), &client, None)).await?;
+    let (rb, tb) = Box::pin(prepare_request(root, req, Some(eb), &client, None)).await?;
     let ca = inspect_outbound(ra, ta)?;
     let cb = inspect_outbound(rb, tb)?;
 
-    let client = WireClient::new(WireClientConfig::default());
     let twin =
         Box::pin(client.twin_run(ca, cb, &req.assertions, &ws.config.volatile_paths)).await?;
 
@@ -1156,7 +1339,20 @@ async fn cmd_test(root: &Path, salt: &str, args: TestArgs, fmt: OutputFormat) ->
             }
         }
 
-        let (resolved, taints) = template::resolve_request(req, env, None)?;
+        let (resolved, taints) = match Box::pin(prepare_request(root, req, env, &wire, None)).await
+        {
+            Ok(res) => res,
+            Err(AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. })) => {
+                failed_reqs += 1;
+                results.push(json!({
+                    "request": req.name,
+                    "passed": false,
+                    "error": format!("Firewall blocked {} violation(s)", violations.len())
+                }));
+                continue;
+            }
+            Err(other) => return Err(other.into()),
+        };
         let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
             Ok(c) => c,
             Err(AirlockError::FirewallBlocked { violations, .. }) => {
@@ -1900,7 +2096,19 @@ async fn run_impacted_batch(
     let mut outcomes = Vec::new();
 
     for req in &sel.impacted_requests {
-        let (resolved, taints) = template::resolve_request(req, env, None)?;
+        let (resolved, taints) = match Box::pin(prepare_request(root, req, env, &wire, None)).await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                all_ok = false;
+                outcomes.push(json!({
+                    "request": req.name,
+                    "passed": false,
+                    "error": e.to_string(),
+                }));
+                continue;
+            }
+        };
         let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
             Ok(c) => c,
             Err(e) => {
@@ -2923,4 +3131,394 @@ async fn cmd_grpc(root: &Path, salt: &str, args: GrpcArgs, fmt: OutputFormat) ->
     } else {
         ExitCode::from(1)
     })
+}
+
+fn cmd_vault(root: &Path, args: VaultArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    match args.action {
+        VaultSubcommand::Init { recipients } => {
+            let status = init_vault(root, &recipients)?;
+            let entries = vault_list_metadata(root)?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": status,
+                            "entries": entries
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "{} Initialized Age team vault `.recon.secrets.age` (recipients={}, entries={})",
+                        "OK".green().bold(),
+                        status.recipients.len(),
+                        status.entry_count
+                    );
+                    if let Some(rec) = &status.local_recipient {
+                        println!("  Local recipient: {rec}");
+                    }
+                    println!("  Local private key (gitignored): .recon/vault.key");
+                }
+            }
+        }
+        VaultSubcommand::Keygen => {
+            let pair = generate_identity();
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "public_key": pair.public_key,
+                            "secret_key": pair.secret_key
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Public recipient (share with team): {}",
+                        pair.public_key.cyan()
+                    );
+                    println!(
+                        "Private identity (save in `.recon/vault.key` or `RECON_AGE_KEY`): {}",
+                        pair.secret_key
+                    );
+                }
+            }
+        }
+        VaultSubcommand::Set {
+            key,
+            value,
+            allowed_hosts,
+            allow_query_param,
+            description,
+        } => {
+            let entry = vault_set_secret(
+                root,
+                &key,
+                &value,
+                allowed_hosts,
+                allow_query_param,
+                description,
+            )?;
+            let status = vault_status(root)?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "entry": entry,
+                            "status": status
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "{} Encrypted `age://{}` [{}] (hosts={:?})",
+                        "OK".green().bold(),
+                        entry.key,
+                        entry.value_fingerprint,
+                        entry.allowed_hosts
+                    );
+                }
+            }
+        }
+        VaultSubcommand::List => {
+            let status = vault_status(root)?;
+            let entries = vault_list_metadata(root)?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": status,
+                            "entries": entries
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Vault: initialized={}, unlocked={}, recipients={}, entries={}",
+                        status.initialized,
+                        status.unlocked,
+                        status.recipients.len(),
+                        status.entry_count
+                    );
+                    for entry in entries {
+                        println!(
+                            "  - age://{} [{}] hosts={:?} query_ok={}",
+                            entry.key,
+                            entry.value_fingerprint,
+                            entry.allowed_hosts,
+                            entry.allow_query_param
+                        );
+                    }
+                }
+            }
+        }
+        VaultSubcommand::Delete { key } => {
+            let deleted = vault_delete_secret(root, &key)?;
+            let status = vault_status(root)?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "deleted": deleted,
+                            "status": status
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!("Deleted `{key}`: {deleted}");
+                }
+            }
+        }
+        VaultSubcommand::AddRecipient { recipient } => {
+            let status = vault_add_recipient(root, &recipient)?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "status": status }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "{} Authorized `{recipient}` (total recipients={})",
+                        "OK".green().bold(),
+                        status.recipients.len()
+                    );
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_auth(root: &Path, args: AuthArgs, fmt: OutputFormat) -> Result<ExitCode> {
+    let ws = Workspace::load(root).ok();
+    match args.action {
+        AuthSubcommand::Status => {
+            let status = vault_status(root)?;
+            let profiles = TokenStore::open(root).list_meta()?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "providers": status.providers,
+                            "vault": status,
+                            "profiles": profiles
+                        }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "Providers: age_unlocked={}, dotenv={}, op_cli={}, keychain={}",
+                        status.providers.age_unlocked,
+                        status.providers.dotenv_present,
+                        status.providers.op_cli_available,
+                        status.providers.keychain_tool_available
+                    );
+                    if profiles.is_empty() {
+                        println!("Cached OAuth 2.0 profiles: (none)");
+                    } else {
+                        for p in profiles {
+                            println!(
+                                "  - {} ({}) expired={} refresh={} hosts={:?} [{}]",
+                                p.profile,
+                                p.token_url,
+                                p.is_expired,
+                                p.has_refresh_token,
+                                p.allowed_hosts,
+                                p.token_fingerprint
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        AuthSubcommand::Oauth2Token {
+            token_url,
+            client_id,
+            client_secret,
+            scope,
+            audience,
+            profile,
+            allowed_hosts,
+            refresh,
+            env,
+        } => {
+            let env_spec = ws.as_ref().and_then(|w| {
+                let name = env.as_deref().unwrap_or(w.config.default_env.as_str());
+                w.environment(Some(name))
+            });
+            let wire = WireClient::new(WireClientConfig::default());
+            let params = OAuth2TokenParams {
+                token_url,
+                auth_url: None,
+                client_id,
+                client_secret,
+                scope,
+                audience,
+                profile,
+                allowed_hosts,
+                use_pkce: true,
+            };
+            let meta = if refresh {
+                Box::pin(refresh_cached_token(root, &wire, env_spec, &params)).await?
+            } else {
+                Box::pin(acquire_client_credentials(root, &wire, env_spec, &params)).await?
+            };
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "token": meta }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "{} OAuth2 token cached for `{}` [{}] (refresh={})",
+                        "OK".green().bold(),
+                        meta.profile,
+                        meta.token_fingerprint,
+                        meta.has_refresh_token
+                    );
+                }
+            }
+        }
+        AuthSubcommand::Oauth2Login {
+            auth_url,
+            token_url,
+            client_id,
+            client_secret,
+            scope,
+            audience,
+            profile,
+            allowed_hosts,
+            pkce,
+            timeout_secs,
+            env,
+        } => {
+            let env_spec = ws.as_ref().and_then(|w| {
+                let name = env.as_deref().unwrap_or(w.config.default_env.as_str());
+                w.environment(Some(name))
+            });
+            let params = OAuth2TokenParams {
+                token_url,
+                auth_url: Some(auth_url),
+                client_id,
+                client_secret,
+                scope,
+                audience,
+                profile,
+                allowed_hosts,
+                use_pkce: pkce,
+            };
+            let session = start_pkce_auth_flow(params).await?;
+            eprintln!(
+                "Open in browser to authenticate:\n  {}\nWaiting on {} (timeout {}s)...",
+                session.authorize_url, session.redirect_uri, timeout_secs
+            );
+            let wire = WireClient::new(WireClientConfig::default());
+            let meta =
+                Box::pin(session.wait_for_callback(root, &wire, env_spec, timeout_secs)).await?;
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "token": meta }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!(
+                        "{} PKCE login cached `{}` [{}]",
+                        "OK".green().bold(),
+                        meta.profile,
+                        meta.token_fingerprint
+                    );
+                }
+            }
+        }
+        AuthSubcommand::SignPreview {
+            scheme,
+            method,
+            url,
+            body,
+            access_key_id,
+            secret,
+            session_token,
+            region,
+            service,
+            algorithm,
+            encoding,
+            header_name,
+            timestamp_header,
+            payload_template,
+        } => {
+            let http_method = HttpMethod::from_token(&method);
+            let resolved_secret = resolve_single_secret_ref(root, &secret)?;
+            let preview = if scheme.eq_ignore_ascii_case("aws_sigv4") {
+                let ak = resolve_single_secret_ref(root, access_key_id.as_deref().unwrap_or(""))?;
+                let st = session_token
+                    .as_deref()
+                    .map(|s| resolve_single_secret_ref(root, s))
+                    .transpose()?;
+                sign_aws_sigv4(&AwsSigV4Input {
+                    method: &http_method,
+                    url: &url,
+                    headers: &[],
+                    body: body.as_bytes(),
+                    access_key_id: &ak,
+                    secret_access_key: &resolved_secret,
+                    session_token: st.as_deref(),
+                    region: &region,
+                    service: &service,
+                    timestamp: None,
+                    include_payload_hash: true,
+                })?
+            } else {
+                let alg = if algorithm.eq_ignore_ascii_case("sha512") {
+                    HmacAlgorithm::Sha512
+                } else {
+                    HmacAlgorithm::Sha256
+                };
+                let enc = if encoding.eq_ignore_ascii_case("base64") {
+                    HmacEncoding::Base64
+                } else {
+                    HmacEncoding::Hex
+                };
+                let unescaped_template = payload_template.replace("\\n", "\n");
+                sign_hmac(&HmacInput {
+                    method: &http_method,
+                    url: &url,
+                    body: body.as_bytes(),
+                    secret: &resolved_secret,
+                    algorithm: alg,
+                    header_name: &header_name,
+                    timestamp_header: timestamp_header.as_deref(),
+                    payload_template: &unescaped_template,
+                    encoding: enc,
+                    timestamp_secs: None,
+                })?
+            };
+            match fmt {
+                OutputFormat::Json | OutputFormat::Agent => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "preview": preview }))?
+                    );
+                }
+                OutputFormat::Human | OutputFormat::Auto => {
+                    println!("Scheme: {} ({})", preview.scheme, preview.credential_scope);
+                    for h in preview.headers {
+                        println!("  {}: {}", h.name.cyan(), h.value);
+                    }
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }

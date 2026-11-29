@@ -178,6 +178,31 @@ test.describe('Recon End-to-End UI Suite', () => {
     await page.mouse.click(5, 5);
     await expect(page.getByText('Freeze-to-Mock & Shadow Studio')).toBeHidden();
 
+    // Phase 5: Auth & Secrets Vault (Age Vault Zero-Plaintext + OAuth2 Sandbox + AWS SigV4 Preview)
+    await page.getByRole('button', { name: 'Vault', exact: true }).click();
+    await expect(page.getByText('Auth & Secrets Vault')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Initialize Vault' }).click();
+    await expect(page.getByText('Vault Secrets (0)')).toBeVisible();
+
+    await page.getByPlaceholder('Secret Key (e.g. STRIPE_TEAM_KEY)').fill('STRIPE_TEAM_KEY');
+    await page.getByPlaceholder('Secret Value (encrypted locally)').fill('sk_test_e2e_secret_000');
+    await page.getByRole('button', { name: 'Save to Vault' }).click();
+    await expect(page.getByText('age://STRIPE_TEAM_KEY')).toBeVisible();
+    expect(await page.textContent('body')).not.toContain('sk_test_e2e_secret_000');
+
+    await page.getByRole('button', { name: 'OAuth 2.0 / OIDC' }).click();
+    await page.getByRole('button', { name: 'Acquire Token' }).click();
+    await expect(page.getByText('sandbox-demo')).toBeVisible();
+    expect(await page.textContent('body')).not.toContain('recon_sandbox_tok_');
+
+    await page.getByRole('button', { name: 'SigV4 & HMAC' }).click();
+    await page.getByRole('button', { name: 'Preview Signature' }).click();
+    await expect(page.getByText(/Authorization:\s*AWS4-HMAC-SHA256/)).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(page.getByText('Auth & Secrets Vault')).toBeHidden();
+
     // Theme switcher toggles html[data-theme="light"] and back to "dark"
     const themeBtn = page.getByTitle('Toggle Obsidian / Daylight theme');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');

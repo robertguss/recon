@@ -112,6 +112,49 @@ pub enum ApiKeyLocation {
     Query,
 }
 
+/// OAuth 2.0 / OIDC grant flow supported by `recon-auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuth2Grant {
+    /// Two-legged `client_credentials` token exchange.
+    #[default]
+    ClientCredentials,
+    /// Interactive Authorization Code (+ optional PKCE) browser loopback flow.
+    AuthorizationCode,
+    /// Refresh token exchange.
+    RefreshToken,
+}
+
+/// Cryptographic digest algorithm for custom HMAC request signing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HmacAlgorithm {
+    /// HMAC-SHA256.
+    #[default]
+    Sha256,
+    /// HMAC-SHA512.
+    Sha512,
+}
+
+/// Digest string encoding format for custom HMAC request signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HmacEncoding {
+    /// Lowercase hex encoding.
+    #[default]
+    Hex,
+    /// Standard Base64 encoding.
+    Base64,
+}
+
+fn default_hmac_header() -> String {
+    "X-Signature".to_string()
+}
+
+fn default_hmac_template() -> String {
+    "{timestamp}\n{method}\n{path}\n{body}".to_string()
+}
+
 /// Authentication configuration attached to a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -139,6 +182,70 @@ pub enum AuthConfig {
         value: String,
         /// Injection point.
         location: ApiKeyLocation,
+    },
+    /// Managed OAuth 2.0 / OIDC access token with optional PKCE and automatic refresh.
+    #[serde(rename = "oauth2")]
+    OAuth2 {
+        /// OAuth 2.0 grant mode.
+        #[serde(default)]
+        grant: OAuth2Grant,
+        /// Token endpoint URL (`{{template}}` vars supported).
+        token_url: String,
+        /// Authorization endpoint URL (for `authorization_code` interactive login).
+        #[serde(default)]
+        auth_url: Option<String>,
+        /// OAuth client identifier.
+        client_id: String,
+        /// Optional client secret (`{{template}}` / `age://` / `env://` supported).
+        #[serde(default)]
+        client_secret: Option<String>,
+        /// Optional space-separated OAuth scope string.
+        #[serde(default)]
+        scope: Option<String>,
+        /// Optional target API audience.
+        #[serde(default)]
+        audience: Option<String>,
+        /// Cached profile key inside `.recon/tokens.json` (defaults to `client_id@host`).
+        #[serde(default)]
+        profile: Option<String>,
+        /// Enable PKCE (`S256`) on Authorization Code flows.
+        #[serde(default = "default_true")]
+        use_pkce: bool,
+    },
+    /// AWS Signature Version 4 request signer (`AWS4-HMAC-SHA256`).
+    #[serde(rename = "aws_sigv4")]
+    AwsSigV4 {
+        /// AWS Access Key ID (`{{template}}` supported).
+        access_key_id: String,
+        /// AWS Secret Access Key (`{{template}}` supported).
+        secret_access_key: String,
+        /// Optional AWS STS session token (`X-Amz-Security-Token`).
+        #[serde(default)]
+        session_token: Option<String>,
+        /// Target AWS region (e.g. `us-east-1`).
+        region: String,
+        /// Target AWS service slug (e.g. `s3`, `execute-api`, `iam`).
+        service: String,
+    },
+    /// Custom HMAC request signature header (`X-Signature` etc.).
+    Hmac {
+        /// Shared HMAC signing secret (`{{template}}` supported).
+        secret: String,
+        /// Digest algorithm (`sha256` or `sha512`).
+        #[serde(default)]
+        algorithm: HmacAlgorithm,
+        /// Signature destination HTTP header name.
+        #[serde(default = "default_hmac_header")]
+        header_name: String,
+        /// Optional header receiving the Unix epoch seconds timestamp.
+        #[serde(default)]
+        timestamp_header: Option<String>,
+        /// Canonical payload template supporting `{timestamp}`, `{method}`, `{path}`, `{query}`, `{body}`.
+        #[serde(default = "default_hmac_template")]
+        payload_template: String,
+        /// Output signature encoding (`hex` or `base64`).
+        #[serde(default)]
+        encoding: HmacEncoding,
     },
 }
 
@@ -732,5 +839,55 @@ mod tests {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: RequestSpec = serde_json::from_str(&encoded).unwrap();
         assert_eq!(req, decoded);
+    }
+
+    #[test]
+    fn phase5_auth_config_kinds_match_ui_tags() {
+        let oauth = AuthConfig::OAuth2 {
+            grant: OAuth2Grant::ClientCredentials,
+            token_url: "https://auth.example.com/token".to_string(),
+            auth_url: None,
+            client_id: "cid".to_string(),
+            client_secret: None,
+            scope: None,
+            audience: None,
+            profile: None,
+            use_pkce: true,
+        };
+        let oauth_val = serde_json::to_value(&oauth).unwrap();
+        assert_eq!(oauth_val["kind"], "oauth2");
+        assert_eq!(
+            serde_json::from_value::<AuthConfig>(oauth_val).unwrap(),
+            oauth
+        );
+
+        let sigv4 = AuthConfig::AwsSigV4 {
+            access_key_id: "AKID".to_string(),
+            secret_access_key: "SECRET".to_string(),
+            session_token: None,
+            region: "us-east-1".to_string(),
+            service: "iam".to_string(),
+        };
+        let sigv4_val = serde_json::to_value(&sigv4).unwrap();
+        assert_eq!(sigv4_val["kind"], "aws_sigv4");
+        assert_eq!(
+            serde_json::from_value::<AuthConfig>(sigv4_val).unwrap(),
+            sigv4
+        );
+
+        let hmac = AuthConfig::Hmac {
+            secret: "sec".to_string(),
+            algorithm: HmacAlgorithm::Sha256,
+            header_name: "X-Signature".to_string(),
+            timestamp_header: None,
+            payload_template: "{body}".to_string(),
+            encoding: HmacEncoding::Hex,
+        };
+        let hmac_val = serde_json::to_value(&hmac).unwrap();
+        assert_eq!(hmac_val["kind"], "hmac");
+        assert_eq!(
+            serde_json::from_value::<AuthConfig>(hmac_val).unwrap(),
+            hmac
+        );
     }
 }

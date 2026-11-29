@@ -185,6 +185,9 @@ pub fn resolve_request(
                 url.query_pairs_mut().append_pair(key, &val);
             }
         },
+        AuthConfig::OAuth2 { .. } | AuthConfig::AwsSigV4 { .. } | AuthConfig::Hmac { .. } => {
+            // Resolved & applied cleanly by `recon-auth::prepare_request` after variable interpolation.
+        }
     }
 
     let (body, body_text, default_ct) = match &req.body {
@@ -339,7 +342,8 @@ fn has_header(headers: &[HeaderEntry], name: &str) -> bool {
     headers.iter().any(|h| h.name.eq_ignore_ascii_case(name))
 }
 
-fn resolve_string(
+/// Resolves `{{template}}` expressions inside a single string while recording [`TaintSpan`] provenance.
+pub fn resolve_string(
     input: &str,
     env: Option<&EnvironmentSpec>,
     overrides: Option<&std::collections::HashMap<String, String>>,

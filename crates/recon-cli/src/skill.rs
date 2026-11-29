@@ -40,9 +40,13 @@ Recon is a local-first API reconnaissance console combining Git-native `.http` c
 10. **DAG Workflows, Micro-Load Lab & `fetchkeel` Pagination:**
    - MCP: `recon_run_flow(flow_path, env?)` / `recon_load_test(request, total_requests<=500, concurrency<=25, ...)` / `recon_paginate(request, ...)`
    - CLI: `recon flow run flows/onboard.flow.toml` / `recon load <req> -n 100 -c 10 --p99-budget-ms 150` / `recon paginate <req> --airlock --emit-fetchkeel stream.toml`
-11. **Real-Time & Typed Protocols (SSE/AI Streams, WebSocket, GraphQL, Zero-`protoc` gRPC — 19 MCP tools):**
+11. **Real-Time & Typed Protocols (SSE/AI Streams, WebSocket, GraphQL, Zero-`protoc` gRPC — 21 MCP tools):**
    - MCP: `recon_sse_stream(target|url, ...)` / `recon_ws_exchange(target|url, messages?)` / `recon_graphql(url, query|introspect)` / `recon_grpc_call(proto_files, inspect_only|service+method)`
    - CLI: `recon sse <req> --airlock` / `recon ws wss://... --send '{...}' --airlock` / `recon graphql <url> --introspect` / `recon grpc <endpoint> --proto api.proto --service Svc --method Call`
+12. **Auth, Secrets & Age Crypto Vault (Zero-Plaintext over MCP/UI):**
+   - Encrypted team secrets in Git-committed `.recon.secrets.age` + local `.recon/vault.key` or `RECON_AGE_KEY`; pluggable URIs `age://KEY`, `env://VAR`, `file://path`, `op://vault/item/field`, `keychain://svc/acct`.
+   - CLI: `recon vault init|keygen|set|list|delete|add-recipient` and `recon auth status|oauth2-token|oauth2-login|sign-preview` (AWS SigV4 & HMAC-SHA256/512).
+   - MCP (Zero-Plaintext): `recon_vault_list` / `recon_auth_status`.
 
 ## Safety Contract
 

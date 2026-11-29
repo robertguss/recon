@@ -7,6 +7,8 @@
 .recon/flight.db-wal
 .recon/flight.db-shm
 .recon/secrets.local.toml
+.recon/tokens.json
+.recon/vault.key
 *.capsule
 .DS_Store
 /ui/playwright-report

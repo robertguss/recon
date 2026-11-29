@@ -20,6 +20,7 @@ clap.workspace = true
 indexmap.workspace = true
 owo-colors.workspace = true
 recon-airlock.workspace = true
+recon-auth.workspace = true
 recon-contracts.workspace = true
 recon-core.workspace = true
 recon-flight.workspace = true

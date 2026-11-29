@@ -203,7 +203,7 @@ pub fn routes() -> Router {
             .contains("E_AGENT_POLICY_DENIED")
     );
 
-    // 4. Phase 3 & 4 MCP checks: tools/list == 19, load caps & policy, paginate airlock, mock export Zero-PII, flow run
+    // 4. Phase 3, 4 & 5 MCP checks: tools/list == 21, load caps & policy, paginate airlock, mock export Zero-PII, flow run, Zero-Plaintext vault/auth
     let list_req = json!({ "jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {} });
     cli_w
         .write_all(format!("{list_req}\n").as_bytes())
@@ -212,7 +212,7 @@ pub fn routes() -> Router {
     cli_w.flush().await.unwrap();
     let list_line = lines.next_line().await.unwrap().unwrap();
     let list_val: Value = serde_json::from_str(&list_line).unwrap();
-    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 21);
 
     // Reject total_requests > 500
     let over_cap = json!({
@@ -577,6 +577,79 @@ message HelloRes { string greeting = 1; }
         "grpc inspect failed: {grpc_line}"
     );
     assert!(grpc_line.contains("EchoService"));
+
+    // Phase 5: Zero-Plaintext vault & OAuth2 metadata tools over MCP
+    recon_auth::init_vault(dir.path(), &[]).unwrap();
+    recon_auth::vault_set_secret(
+        dir.path(),
+        "MCP_TEAM_KEY",
+        "mcp_secret_xyz_987",
+        vec!["api.example.edu".to_string()],
+        false,
+        Some("MCP team key".to_string()),
+    )
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "mcp_raw_oauth_tok_555",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "mcp_raw_rt_666",
+            "scope": "read:students"
+        })))
+        .mount(&mock)
+        .await;
+    let wire = recon_wire::WireClient::new(recon_wire::WireClientConfig::default());
+    recon_auth::acquire_client_credentials(
+        dir.path(),
+        &wire,
+        None,
+        &recon_auth::OAuth2TokenParams {
+            token_url: format!("{}/oauth/token", mock.uri()),
+            auth_url: None,
+            client_id: "mcp-client".to_string(),
+            client_secret: Some("mcp-client-sec".to_string()),
+            scope: Some("read:students".to_string()),
+            audience: None,
+            profile: Some("mcp-prof".to_string()),
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            use_pkce: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let vault_req = json!({
+        "jsonrpc": "2.0",
+        "id": 55,
+        "method": "tools/call",
+        "params": { "name": "recon_vault_list", "arguments": {} }
+    });
+    cli_w
+        .write_all(format!("{vault_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let vault_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!vault_line.contains("mcp_secret_xyz_987"));
+    assert!(vault_line.contains("MCP_TEAM_KEY"));
+
+    let auth_req = json!({
+        "jsonrpc": "2.0",
+        "id": 56,
+        "method": "tools/call",
+        "params": { "name": "recon_auth_status", "arguments": {} }
+    });
+    cli_w
+        .write_all(format!("{auth_req}\n").as_bytes())
+        .await
+        .unwrap();
+    cli_w.flush().await.unwrap();
+    let auth_line = lines.next_line().await.unwrap().unwrap();
+    assert!(!auth_line.contains("mcp_raw_oauth_tok_555"));
+    assert!(!auth_line.contains("mcp_raw_rt_666"));
+    assert!(auth_line.contains("mcp-prof"));
 
     cli_w.shutdown().await.unwrap();
     drop(lines);

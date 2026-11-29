@@ -304,6 +304,47 @@ export function RequestComposer({
                         location: 'header',
                       },
                     });
+                  if (kind === 'oauth2')
+                    onChange({
+                      ...request,
+                      auth: {
+                        kind: 'oauth2',
+                        grant: 'client_credentials',
+                        token_url: '{{base_url}}/../oauth/token',
+                        auth_url: null,
+                        client_id: 'recon-client',
+                        client_secret: '{{OAUTH_CLIENT_SECRET}}',
+                        scope: 'read:students',
+                        audience: null,
+                        profile: 'default-oauth',
+                        use_pkce: true,
+                      },
+                    });
+                  if (kind === 'aws_sigv4')
+                    onChange({
+                      ...request,
+                      auth: {
+                        kind: 'aws_sigv4',
+                        access_key_id: '{{AWS_ACCESS_KEY_ID}}',
+                        secret_access_key: '{{AWS_SECRET_ACCESS_KEY}}',
+                        session_token: null,
+                        region: 'us-east-1',
+                        service: 'execute-api',
+                      },
+                    });
+                  if (kind === 'hmac')
+                    onChange({
+                      ...request,
+                      auth: {
+                        kind: 'hmac',
+                        secret: '{{HMAC_SECRET}}',
+                        algorithm: 'sha256',
+                        header_name: 'X-Signature',
+                        timestamp_header: 'X-Timestamp',
+                        payload_template: '{timestamp}\n{method}\n{path}\n{body}',
+                        encoding: 'hex',
+                      },
+                    });
                 }}
                 className="w-full rounded border px-2.5 py-1.5 outline-none"
                 style={{
@@ -316,6 +357,9 @@ export function RequestComposer({
                 <option value="bearer">Bearer Token</option>
                 <option value="basic">Basic Auth</option>
                 <option value="api_key">API Key</option>
+                <option value="oauth2">OAuth 2.0 / OIDC (PKCE / Client Credentials)</option>
+                <option value="aws_sigv4">AWS SigV4 (AWS4-HMAC-SHA256)</option>
+                <option value="hmac">Custom HMAC (SHA-256 / SHA-512)</option>
               </select>
             </label>
 
@@ -454,6 +498,302 @@ export function RequestComposer({
                 </select>
               </div>
             )}
+
+            {request.auth.kind === 'oauth2' && (() => {
+              const oa = request.auth;
+              const patch = (next: Partial<typeof oa>) =>
+                onChange({ ...request, auth: { ...oa, ...next } });
+              return (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Grant Type</span>
+                      <select
+                        value={oa.grant}
+                        onChange={(e) =>
+                          patch({
+                            grant: e.target.value as
+                              | 'client_credentials'
+                              | 'authorization_code'
+                              | 'refresh_token',
+                          })
+                        }
+                        className="w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <option value="client_credentials">client_credentials</option>
+                        <option value="authorization_code">authorization_code (PKCE cache)</option>
+                        <option value="refresh_token">refresh_token</option>
+                      </select>
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Profile Key</span>
+                      <input
+                        value={oa.profile ?? ''}
+                        placeholder="default-oauth"
+                        onChange={(e) => patch({ profile: e.target.value || null })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="block space-y-1">
+                    <span style={{ color: 'var(--text-secondary)' }}>Token URL</span>
+                    <input
+                      value={oa.token_url}
+                      placeholder="https://auth.example.com/oauth/token"
+                      onChange={(e) => patch({ token_url: e.target.value })}
+                      className="mono w-full rounded border px-2 py-1.5 outline-none"
+                      style={{
+                        background: 'var(--bg-surface)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Client ID</span>
+                      <input
+                        value={oa.client_id}
+                        placeholder="{{OAUTH_CLIENT_ID}}"
+                        onChange={(e) => patch({ client_id: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Client Secret (age:// or env://)</span>
+                      <input
+                        type="password"
+                        value={oa.client_secret ?? ''}
+                        placeholder="{{OAUTH_CLIENT_SECRET}}"
+                        onChange={(e) => patch({ client_secret: e.target.value || null })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Scope</span>
+                      <input
+                        value={oa.scope ?? ''}
+                        placeholder="read:students"
+                        onChange={(e) => patch({ scope: e.target.value || null })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Audience (optional)</span>
+                      <input
+                        value={oa.audience ?? ''}
+                        placeholder="https://api.example.com"
+                        onChange={(e) => patch({ audience: e.target.value || null })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {request.auth.kind === 'aws_sigv4' && (() => {
+              const sig = request.auth;
+              const patch = (next: Partial<typeof sig>) =>
+                onChange({ ...request, auth: { ...sig, ...next } });
+              return (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Access Key ID</span>
+                      <input
+                        value={sig.access_key_id}
+                        placeholder="{{AWS_ACCESS_KEY_ID}}"
+                        onChange={(e) => patch({ access_key_id: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Secret Access Key</span>
+                      <input
+                        type="password"
+                        value={sig.secret_access_key}
+                        placeholder="{{AWS_SECRET_ACCESS_KEY}}"
+                        onChange={(e) => patch({ secret_access_key: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Region</span>
+                      <input
+                        value={sig.region}
+                        placeholder="us-east-1"
+                        onChange={(e) => patch({ region: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Service</span>
+                      <input
+                        value={sig.service}
+                        placeholder="execute-api"
+                        onChange={(e) => patch({ service: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Session Token (opt)</span>
+                      <input
+                        type="password"
+                        value={sig.session_token ?? ''}
+                        placeholder="STS token"
+                        onChange={(e) => patch({ session_token: e.target.value || null })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {request.auth.kind === 'hmac' && (() => {
+              const hm = request.auth;
+              const patch = (next: Partial<typeof hm>) =>
+                onChange({ ...request, auth: { ...hm, ...next } });
+              return (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block space-y-1 col-span-2">
+                      <span style={{ color: 'var(--text-secondary)' }}>Signing Secret (age:// or env://)</span>
+                      <input
+                        type="password"
+                        value={hm.secret}
+                        placeholder="{{HMAC_SECRET}}"
+                        onChange={(e) => patch({ secret: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Algorithm</span>
+                      <select
+                        value={hm.algorithm}
+                        onChange={(e) =>
+                          patch({ algorithm: e.target.value as 'sha256' | 'sha512' })
+                        }
+                        className="w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <option value="sha256">HMAC-SHA256</option>
+                        <option value="sha512">HMAC-SHA512</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Signature Header</span>
+                      <input
+                        value={hm.header_name}
+                        onChange={(e) => patch({ header_name: e.target.value })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Timestamp Header</span>
+                      <input
+                        value={hm.timestamp_header ?? ''}
+                        placeholder="X-Timestamp"
+                        onChange={(e) => patch({ timestamp_header: e.target.value || null })}
+                        className="mono w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span style={{ color: 'var(--text-secondary)' }}>Encoding</span>
+                      <select
+                        value={hm.encoding}
+                        onChange={(e) => patch({ encoding: e.target.value as 'hex' | 'base64' })}
+                        className="w-full rounded border px-2 py-1.5 outline-none"
+                        style={{
+                          background: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        <option value="hex">hex</option>
+                        <option value="base64">base64</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label className="block space-y-1">
+                    <span style={{ color: 'var(--text-secondary)' }}>Payload Template</span>
+                    <input
+                      value={hm.payload_template}
+                      onChange={(e) => patch({ payload_template: e.target.value })}
+                      className="mono w-full rounded border px-2 py-1.5 outline-none"
+                      style={{
+                        background: 'var(--bg-surface)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    />
+                  </label>
+                </div>
+              );
+            })()}
           </div>
         )}
 

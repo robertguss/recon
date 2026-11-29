@@ -12,6 +12,11 @@ use indexmap::IndexMap;
 use recon_airlock::{
     AirlockError, inspect_outbound, override_once, scrub_response_for_ai, scrub_text_secrets,
 };
+use recon_auth::{
+    AuthError, AwsSigV4Input, HmacInput, OAuth2TokenParams, TokenStore, acquire_client_credentials,
+    init_vault, prepare_request, refresh_cached_token, sign_aws_sigv4, sign_hmac,
+    vault_delete_secret, vault_list_metadata, vault_set_secret, vault_status,
+};
 use recon_contracts::{
     BugCapsule, compute_three_way_drift, export_capsule, infer_odcs_from_samples, parse_odcs_yaml,
     render_capsule_markdown, replay_capsule, serialize_odcs_yaml, validate_json_against_odcs,
@@ -328,9 +333,15 @@ pub async fn send_request(
         .unwrap_or_else(|| ws.config.default_env.clone());
     let env = ws.environment(Some(&env_name));
 
-    let (resolved, taints) =
-        template::resolve_request(&payload.request, env, payload.overrides.as_ref())
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let (resolved, taints) = Box::pin(prepare_request(
+        &state.workspace_root,
+        &payload.request,
+        env,
+        &state.wire,
+        payload.overrides.as_ref(),
+    ))
+    .await
+    .map_err(map_auth_err)?;
 
     let cleared = match inspect_outbound(resolved.clone(), taints.clone()) {
         Ok(c) => c,
@@ -469,10 +480,24 @@ pub async fn twin_run(
         .environment(Some(&payload.env_b))
         .ok_or_else(|| ApiError::BadRequest(format!("unknown environment `{}`", payload.env_b)))?;
 
-    let (ra, ta) = template::resolve_request(&payload.request, Some(ea), None)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let (rb, tb) = template::resolve_request(&payload.request, Some(eb), None)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let (ra, ta) = Box::pin(prepare_request(
+        &state.workspace_root,
+        &payload.request,
+        Some(ea),
+        &state.wire,
+        None,
+    ))
+    .await
+    .map_err(map_auth_err)?;
+    let (rb, tb) = Box::pin(prepare_request(
+        &state.workspace_root,
+        &payload.request,
+        Some(eb),
+        &state.wire,
+        None,
+    ))
+    .await
+    .map_err(map_auth_err)?;
 
     let ca = inspect_outbound(ra, ta.clone()).map_err(|e| match e {
         AirlockError::FirewallBlocked { violations, .. } => ApiError::FirewallBlocked(violations),
@@ -2140,4 +2165,306 @@ fn broadcast_run(state: &ServerState, rec: &RunRecord) {
     let _ = state.events_tx.send(LiveEvent::RunRecorded {
         summary: Box::new(summary),
     });
+}
+
+fn map_auth_err(err: AuthError) -> ApiError {
+    match err {
+        AuthError::Firewall(AirlockError::FirewallBlocked { violations, .. }) => {
+            ApiError::FirewallBlocked(violations)
+        }
+        other => ApiError::BadRequest(other.to_string()),
+    }
+}
+
+pub async fn vault_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let status =
+        vault_status(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let entries = if status.unlocked {
+        vault_list_metadata(&state.workspace_root).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({ "status": status, "entries": entries })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct VaultInitBody {
+    #[serde(default)]
+    pub extra_recipients: Vec<String>,
+}
+
+pub async fn vault_init_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<VaultInitBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let status = init_vault(&state.workspace_root, &payload.extra_recipients)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let entries = vault_list_metadata(&state.workspace_root).unwrap_or_default();
+    Ok(Json(json!({ "status": status, "entries": entries })))
+}
+
+#[derive(Deserialize)]
+pub struct VaultSetBody {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_query_param: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+pub async fn vault_set_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<VaultSetBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let entry = vault_set_secret(
+        &state.workspace_root,
+        &payload.key,
+        &payload.value,
+        payload.allowed_hosts,
+        payload.allow_query_param,
+        payload.description,
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let status =
+        vault_status(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "entry": entry, "status": status })))
+}
+
+pub async fn vault_delete_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let deleted = vault_delete_secret(&state.workspace_root, &key)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let status =
+        vault_status(&state.workspace_root).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted, "status": status })))
+}
+
+pub async fn oauth2_status_handler(State(state): State<ServerState>) -> ApiResult<Value> {
+    let profiles = TokenStore::open(&state.workspace_root)
+        .list_meta()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "profiles": profiles })))
+}
+
+#[derive(Deserialize)]
+pub struct OAuth2TokenBody {
+    #[serde(default)]
+    pub grant: recon_core::OAuth2Grant,
+    pub token_url: String,
+    #[serde(default)]
+    pub auth_url: Option<String>,
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    pub use_pkce: bool,
+    #[serde(default)]
+    pub env: Option<String>,
+}
+
+pub async fn oauth2_token_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<OAuth2TokenBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let ws = load_workspace(&state)?;
+    let env_name = payload
+        .env
+        .clone()
+        .unwrap_or_else(|| ws.config.default_env.clone());
+    let env = ws.environment(Some(&env_name));
+
+    let params = OAuth2TokenParams {
+        token_url: payload.token_url,
+        auth_url: payload.auth_url,
+        client_id: payload.client_id,
+        client_secret: payload.client_secret,
+        scope: payload.scope,
+        audience: payload.audience,
+        profile: payload.profile,
+        allowed_hosts: payload.allowed_hosts,
+        use_pkce: payload.use_pkce,
+    };
+
+    let meta = match payload.grant {
+        recon_core::OAuth2Grant::RefreshToken => Box::pin(refresh_cached_token(
+            &state.workspace_root,
+            &state.wire,
+            env,
+            &params,
+        ))
+        .await
+        .map_err(map_auth_err)?,
+        _ => Box::pin(acquire_client_credentials(
+            &state.workspace_root,
+            &state.wire,
+            env,
+            &params,
+        ))
+        .await
+        .map_err(map_auth_err)?,
+    };
+
+    Ok(Json(json!({ "token": meta })))
+}
+
+pub async fn oauth2_evict_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    AxumPath(profile): AxumPath<String>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let deleted = TokenStore::open(&state.workspace_root)
+        .evict(&profile)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+pub struct SignPreviewBody {
+    pub scheme: String,
+    #[serde(default)]
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub headers: Vec<HeaderEntry>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub algorithm: recon_core::HmacAlgorithm,
+    #[serde(default)]
+    pub encoding: recon_core::HmacEncoding,
+    #[serde(default)]
+    pub header_name: Option<String>,
+    #[serde(default)]
+    pub timestamp_header: Option<String>,
+    #[serde(default)]
+    pub payload_template: Option<String>,
+}
+
+pub async fn sign_preview_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<SignPreviewBody>,
+) -> ApiResult<Value> {
+    check_token(&headers, &state)?;
+    let method = if payload.method.trim().is_empty() {
+        recon_core::HttpMethod::Get
+    } else {
+        recon_core::HttpMethod::from_token(&payload.method)
+    };
+    let resolved_secret =
+        recon_auth::resolve_single_secret_ref(&state.workspace_root, &payload.secret)
+            .map_err(map_auth_err)?;
+
+    let preview = if payload.scheme.eq_ignore_ascii_case("aws_sigv4") {
+        let ak = recon_auth::resolve_single_secret_ref(
+            &state.workspace_root,
+            payload.access_key_id.as_deref().unwrap_or(""),
+        )
+        .map_err(map_auth_err)?;
+        sign_aws_sigv4(&AwsSigV4Input {
+            method: &method,
+            url: &payload.url,
+            headers: &payload.headers,
+            body: payload.body.as_bytes(),
+            access_key_id: &ak,
+            secret_access_key: &resolved_secret,
+            session_token: payload.session_token.as_deref(),
+            region: payload.region.as_deref().unwrap_or("us-east-1"),
+            service: payload.service.as_deref().unwrap_or("execute-api"),
+            timestamp: None,
+            include_payload_hash: true,
+        })
+        .map_err(map_auth_err)?
+    } else {
+        sign_hmac(&HmacInput {
+            method: &method,
+            url: &payload.url,
+            body: payload.body.as_bytes(),
+            secret: &resolved_secret,
+            algorithm: payload.algorithm,
+            header_name: payload.header_name.as_deref().unwrap_or("X-Signature"),
+            timestamp_header: payload.timestamp_header.as_deref(),
+            payload_template: payload
+                .payload_template
+                .as_deref()
+                .unwrap_or("{timestamp}\n{method}\n{path}\n{body}"),
+            encoding: payload.encoding,
+            timestamp_secs: None,
+        })
+        .map_err(map_auth_err)?
+    };
+
+    Ok(Json(json!({ "preview": preview })))
+}
+
+/// Built-in offline OAuth 2.0 token sandbox (`/_sandbox/oauth/token`) supporting
+/// `client_credentials`, `refresh_token`, and `authorization_code` grants.
+pub async fn sandbox_oauth_token(body: String) -> (StatusCode, Json<Value>) {
+    let mut grant = String::from("client_credentials");
+    let mut client_id = String::from("demo-client");
+    let mut scope = String::from("read:students write:enrollments");
+
+    if let Ok(json_val) = serde_json::from_str::<Value>(&body) {
+        if let Some(g) = json_val["grant_type"].as_str() {
+            grant = g.to_string();
+        }
+        if let Some(c) = json_val["client_id"].as_str() {
+            client_id = c.to_string();
+        }
+        if let Some(s) = json_val["scope"].as_str() {
+            scope = s.to_string();
+        }
+    } else {
+        for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+            match k.as_ref() {
+                "grant_type" => grant = v.into_owned(),
+                "client_id" => client_id = v.into_owned(),
+                "scope" if !v.is_empty() => scope = v.into_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": format!("recon_sandbox_tok_{client_id}_{grant}"),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": format!("recon_sandbox_rt_{client_id}"),
+            "scope": scope
+        })),
+    )
 }

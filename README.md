@@ -7,7 +7,7 @@
 
 > **Install / Download:** Install from source with `cargo install --path crates/recon-cli`, or grab prebuilt CLI & Tauri v2 desktop binaries (Linux, macOS, Windows + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/robertguss/recon/releases).
 
-Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections, an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, native real-time & typed protocols (SSE/AI streams, WebSocket, GraphQL, zero-`protoc` gRPC), and a 19-tool Model Context Protocol (MCP) server for AI coding agents.
+Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-friendly `.http` collections, an immutable hash-chained SQLite Flight Recorder, an Outbound Secret Leak Firewall, a `maskkeel`-compatible PII Airlock, a Zero-Plaintext Age crypto vault (`age://` + `env://` + `op://` + `keychain://`) & OAuth 2.0/PKCE/AWS SigV4/HMAC signers, native real-time & typed protocols (SSE/AI streams, WebSocket, GraphQL, zero-`protoc` gRPC), and a 21-tool Model Context Protocol (MCP) server for AI coding agents.
 
 ---
 
@@ -18,14 +18,15 @@ Recon combines an embedded Linear-grade web & Tauri v2 desktop client, Git-frien
 | **Account / Cloud Lock-in** | **Zero** — 100% offline & local-first | Account required; cloud sync default | Offline core (paid Team/Pro features) | Offline Scratch Pad; cloud account pushed |
 | **Runtime Footprint** | **Single native Rust binary** + optional Tauri v2 shell | Electron desktop (~350MB+) | Electron desktop | Electron desktop |
 | **Collection Storage** | Plain **Git-native `.http`** files + `# @handler` links | Proprietary JSON | Custom `.bru` DSL | JSON / YAML DB export |
-| **Outbound Secret Leak Firewall** | **Typestate-enforced** host-scoped secret taint guard | Basic secret masking in UI only | `.env` gitignore | Manual env vars |
+| **Outbound Secret Leak Firewall** | **Typestate-enforced** host-scoped secret taint guard + **Age `.recon.secrets.age` team vault** | Basic secret masking in UI only | `.env` gitignore | Manual env vars |
+| **OAuth 2.0 & Request Signing** | **Client Credentials, Refresh, PKCE loopback, AWS SigV4, HMAC-SHA256/512** + offline sandbox | Cloud-synced OAuth | Basic OAuth2 | Cloud/plugin auth |
 | **PII Airlock & Compliance Receipts** | **Deterministic `maskkeel` HMAC-SHA256**, zero-leak check, SHA-256 receipt | Not built-in | Not built-in | Not built-in |
 | **CI Runner Limits** | **Unlimited** local/CI (`recon test`, exit `0`/`1`/`2`) | Collection runner limits on free tiers | Unlimited CLI | Inso CLI |
 | **Code-to-Collection Drift Radar** | **Tree-sitter AST + OpenAPI + Flight** 3-way drift & ODCS v3.2.0 | OpenAPI lint only | None | OpenAPI lint |
 | **SSE / AI Stream Telemetry** | **OpenAI / Anthropic / Gemini token decoder, TTFT & tok/s** | Basic SSE stream view | Basic SSE | Basic SSE |
 | **Native gRPC (Zero `protoc`)** | **Pure Rust `protox` + `prost-reflect`** over HTTP/2 (`h2`/`h2c`) | Requires `.proto` upload / electron | Experimental | Requires local setup |
 | **Micro-Load & DAG Flows** | **Built-in `HdrHistogram` SLA runner + TOML DAGs + `fetchkeel` export** | Cloud runner limits | Sequential runs only | Basic chaining |
-| **AI Agent / MCP Integration** | **19-tool stdio MCP server** strictly behind Policy & PII Airlock | External/beta cloud agent | Not built-in | Not built-in |
+| **AI Agent / MCP Integration** | **21-tool stdio MCP server** strictly behind Policy & PII Airlock (Zero-Plaintext vault metadata) | External/beta cloud agent | Not built-in | Not built-in |
 
 ---
 
@@ -89,11 +90,19 @@ recon graphql "{{base_url}}/graphql" --introspect
 recon graphql "{{base_url}}/graphql" --query "{ students { student_id email } }" --airlock
 recon grpc --inspect --proto api/service.proto
 recon grpc http://127.0.0.1:50051 --proto api/service.proto --service demo.Greeter --method SayHello --data '{"name":"Ada"}' --airlock
+
+# Age encrypted team vault, OAuth 2.0 / PKCE & AWS SigV4 / HMAC request signing (Phase 5)
+recon vault init
+recon vault set STRIPE_KEY sk_test_... --host api.stripe.com
+recon vault list --format json
+recon auth status
+recon auth oauth2-token --token-url http://127.0.0.1:8787/_sandbox/oauth/token --client-id demo --client-secret secret
+recon auth sign-preview --scheme aws_sigv4 --url https://iam.amazonaws.com/?Action=ListUsers --access-key-id AKIDEXAMPLE --secret age://AWS_SECRET --region us-east-1 --service iam
 ```
 
 ---
 
-## Workspace Crates Architecture (Phases 1–4)
+## Workspace Crates Architecture (Phases 1–5)
 
 All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV `1.90`, and zero panics across FFI/network boundaries.
 
@@ -108,14 +117,15 @@ All library crates enforce `#![forbid(unsafe_code)]`, Rust Edition `2024`, MSRV 
 | [`recon-proxy`](file:///home/exedev/Projects/recon/crates/recon-proxy) | Freeze-to-Mock localhost server with Chaos injection, zero-cert Reverse Capture Proxy, Shadow Mirror, live `notify` Watch Daemon |
 | [`recon-lab`](file:///home/exedev/Projects/recon/crates/recon-lab) | Topological DAG workflow engine (`*.flow.toml`), `HdrHistogram` micro-load tester with p95/p99 SLA budgets, smart pagination + `fetchkeel` TOML synthesis |
 | [`recon-proto`](file:///home/exedev/Projects/recon/crates/recon-proto) | SSE & OpenAI/Anthropic/Gemini LLM stream inspector (TTFT & tok/s), interactive/scripted WebSockets, GraphQL + `__schema`, pure-Rust zero-`protoc` gRPC |
-| [`recon-mcp`](file:///home/exedev/Projects/recon/crates/recon-mcp) | 19-tool stdio JSON-RPC 2.0 MCP server strictly gated by Agent Policy & PII Airlock |
-| [`recon-server`](file:///home/exedev/Projects/recon/crates/recon-server) | Localhost Axum + WebSocket server embedding `ui/dist/` and offline protocol sandboxes |
-| [`recon-cli`](file:///home/exedev/Projects/recon/crates/recon-cli) | Unified `recon` CLI with TTY-aware `--format auto\|human\|agent\|json` and bundled `SKILL.md` generator |
+| [`recon-auth`](file:///home/exedev/Projects/recon/crates/recon-auth) | Git-committed Age X25519 team vault (`.recon.secrets.age`), pluggable secret URIs (`age://`, `env://`, `file://`, `op://`, `keychain://`), OAuth 2.0/PKCE lifecycle, pure-Rust AWS SigV4 & HMAC-SHA256/512 signers |
+| [`recon-mcp`](file:///home/exedev/Projects/recon/crates/recon-mcp) | 21-tool stdio JSON-RPC 2.0 MCP server strictly gated by Agent Policy, PII Airlock & Zero-Plaintext vault controls |
+| [`recon-server`](file:///home/exedev/Projects/recon/crates/recon-server) | Localhost Axum + WebSocket server embedding `ui/dist/` and offline protocol + OAuth 2.0 sandboxes |
+| [`recon-cli`](file:///home/exedev/Projects/recon/crates/recon-cli) | Unified `recon` CLI (`vault`, `auth`, `send`, `twin`, `test`, `sse`, `ws`, `graphql`, `grpc`, `mcp`, `skill`) with TTY-aware `--format auto\|human\|agent\|json` |
 | [`recon-desktop`](file:///home/exedev/Projects/recon/apps/desktop/src-tauri) | Native Tauri v2 desktop wrapper reusing `recon-server` directly (zero Electron) |
 
 ---
 
-## MCP Configuration for AI Coding Agents (19 Tools)
+## MCP Configuration for AI Coding Agents (21 Tools)
 
 Add Recon to **Claude Code**, **Codex**, or **Cursor** (`~/.claude.json`, `.mcp.json`, or Cursor MCP settings):
 
@@ -139,6 +149,7 @@ Available MCP tools exposed over stdio JSON-RPC 2.0:
 - **Compliance & Incident Sharing:** `recon_airlock_verify`, `recon_export_capsule`, `recon_mock_export`
 - **Workflows, Load & Ingestion:** `recon_run_flow`, `recon_load_test`, `recon_paginate`
 - **Real-Time & Typed Protocols:** `recon_sse_stream`, `recon_ws_exchange`, `recon_graphql`, `recon_grpc_call`
+- **Auth & Secrets (Zero-Plaintext):** `recon_vault_list`, `recon_auth_status`
 
 ---
 

@@ -3,12 +3,16 @@ import { FirewallBlockedError, connectLiveEvents, reconApi } from './api/client'
 import { CommandPalette, type PaletteAction } from './components/CommandPalette';
 import { FirewallAlertModal } from './components/FirewallAlertModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
+import type { AuthVaultTab } from './components/AuthVaultModal';
 import type { ProtocolTab } from './components/ProtocolsModal';
 import { RequestComposer } from './components/RequestComposer';
 import { ResponseInspector, type ResponseTab } from './components/ResponseInspector';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 
+const AuthVaultModal = lazy(() =>
+  import('./components/AuthVaultModal').then((m) => ({ default: m.AuthVaultModal })),
+);
 const CapsuleModal = lazy(() =>
   import('./components/CapsuleModal').then((m) => ({ default: m.CapsuleModal })),
 );
@@ -87,6 +91,8 @@ export function App() {
   const [proxyOpen, setProxyOpen] = useState(false);
   const [protocolsOpen, setProtocolsOpen] = useState(false);
   const [protocolTab, setProtocolTab] = useState<ProtocolTab>('sse');
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultTab, setVaultTab] = useState<AuthVaultTab>('vault');
   const [mockActive, setMockActive] = useState(false);
   const [shadowActive, setShadowActive] = useState(false);
   const [firewallViolations, setFirewallViolations] = useState<SecretViolation[] | null>(null);
@@ -425,6 +431,30 @@ export function App() {
         setProtocolsOpen(true);
       },
     },
+    {
+      id: 'auth-vault',
+      label: 'Open Age Encrypted Secrets Vault',
+      run: () => {
+        setVaultTab('vault');
+        setVaultOpen(true);
+      },
+    },
+    {
+      id: 'auth-oauth2',
+      label: 'Open OAuth 2.0 / OIDC Token Manager',
+      run: () => {
+        setVaultTab('oauth2');
+        setVaultOpen(true);
+      },
+    },
+    {
+      id: 'auth-signing',
+      label: 'Open AWS SigV4 & HMAC Signer',
+      run: () => {
+        setVaultTab('signing');
+        setVaultOpen(true);
+      },
+    },
     { id: 'blur', label: 'Toggle Screen-Share PII Demo Mask', hint: 'P', run: () => setDemoBlur((v) => !v) },
     { id: 'diff', label: 'Open Semantic Diff View', hint: 'D', run: () => setRespTab('diff') },
     { id: 'airlock', label: 'Inspect AI Airlock & Zero-PII Receipt', run: () => setRespTab('airlock') },
@@ -462,6 +492,10 @@ export function App() {
         onOpenFlows={() => setFlowOpen(true)}
         onOpenStudio={() => setProxyOpen(true)}
         onOpenProtocols={() => setProtocolsOpen(true)}
+        onOpenVault={() => {
+          setVaultTab('vault');
+          setVaultOpen(true);
+        }}
         studioActive={mockActive || shadowActive}
       />
 
@@ -597,6 +631,15 @@ export function App() {
             sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
             onFirewallBlocked={setFirewallViolations}
             onClose={() => setProtocolsOpen(false)}
+          />
+        )}
+        {vaultOpen && (
+          <AuthVaultModal
+            open={vaultOpen}
+            initialTab={vaultTab}
+            sandboxBaseUrl={ws?.sandbox_base_url ?? ''}
+            activeEnv={activeEnv}
+            onClose={() => setVaultOpen(false)}
           />
         )}
       </Suspense>

@@ -10,6 +10,7 @@ members = [
     "crates/recon-proxy",
     "crates/recon-lab",
     "crates/recon-proto",
+    "crates/recon-auth",
     "crates/recon-mcp",
     "crates/recon-server",
     "crates/recon-cli",
@@ -32,6 +33,7 @@ recon-contracts = { path = "crates/recon-contracts" }
 recon-proxy = { path = "crates/recon-proxy" }
 recon-lab = { path = "crates/recon-lab" }
 recon-proto = { path = "crates/recon-proto" }
+recon-auth = { path = "crates/recon-auth" }
 recon-mcp = { path = "crates/recon-mcp" }
 recon-server = { path = "crates/recon-server" }
 
@@ -84,6 +86,8 @@ protox = "0.10"
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 
+age = { version = "0.12", features = ["armor"] }
+secrecy = "0.10"
 wiremock = "0.6"
 assert_cmd = "2.2"
 predicates = "3.1"

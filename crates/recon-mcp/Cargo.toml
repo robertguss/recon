@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 recon-airlock.workspace = true
+recon-auth.workspace = true
 recon-contracts.workspace = true
 recon-core.workspace = true
 recon-flight.workspace = true

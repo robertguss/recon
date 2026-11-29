@@ -881,6 +881,27 @@ fn infer_fetchkeel_auth(
             Some("Basic ".to_string()),
             None,
         ),
+        AuthConfig::OAuth2 { .. } => (
+            "bearer",
+            Some(format!("{env_prefix}_OAUTH_TOKEN")),
+            None,
+            None,
+            None,
+        ),
+        AuthConfig::AwsSigV4 { .. } => (
+            "header",
+            Some(format!("{env_prefix}_AWS_SIGV4")),
+            Some("Authorization".to_string()),
+            None,
+            None,
+        ),
+        AuthConfig::Hmac { header_name, .. } => (
+            "header",
+            Some(format!("{env_prefix}_HMAC_KEY")),
+            Some(header_name.clone()),
+            None,
+            None,
+        ),
         AuthConfig::None => {
             if let Some(auth_hdr) = req
                 .headers

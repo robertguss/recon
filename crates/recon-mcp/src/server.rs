@@ -4,6 +4,7 @@ use recon_airlock::{
     AirlockOutput, MaskConfig, MaskEngine, ReversibleAliasMap, inspect_outbound,
     scrub_response_for_ai, scrub_text_secrets,
 };
+use recon_auth::{TokenStore, prepare_request, vault_list_metadata, vault_status};
 use recon_contracts::{
     compute_three_way_drift, export_capsule, render_capsule_markdown, verify_capsule,
 };
@@ -467,8 +468,18 @@ async fn call_tool(
                 }
             }
 
-            let (resolved, taints) =
-                template::resolve_request(&req_spec, env, None).map_err(|e| e.to_string())?;
+            let (resolved, taints) = Box::pin(prepare_request(
+                &ctx.workspace_root,
+                &req_spec,
+                env,
+                &ctx.wire,
+                None,
+            ))
+            .await
+            .map_err(|e| match e {
+                recon_auth::AuthError::Firewall(fw) => format!("E_FIREWALL_BLOCKED: {fw}"),
+                other => other.to_string(),
+            })?;
 
             if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
                 &ws.config.agent_policy,
@@ -576,10 +587,24 @@ async fn call_tool(
                 .environment(Some(env_b))
                 .ok_or_else(|| format!("environment `{env_b}` not found"))?;
 
-            let (ra, ta) =
-                template::resolve_request(req, Some(ea), None).map_err(|e| e.to_string())?;
-            let (rb, tb) =
-                template::resolve_request(req, Some(eb), None).map_err(|e| e.to_string())?;
+            let (ra, ta) = Box::pin(prepare_request(
+                &ctx.workspace_root,
+                req,
+                Some(ea),
+                &ctx.wire,
+                None,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+            let (rb, tb) = Box::pin(prepare_request(
+                &ctx.workspace_root,
+                req,
+                Some(eb),
+                &ctx.wire,
+                None,
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
 
             for (env_label, resolved) in [(env_a, &ra), (env_b, &rb)] {
                 if let PolicyDecision::Deny { reason } = AgentPolicyEvaluator::evaluate(
@@ -1217,6 +1242,25 @@ async fn call_tool(
 
             Ok(json!({ "response": resp }))
         }
+        "recon_vault_list" => {
+            let status = vault_status(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let entries = if status.unlocked {
+                vault_list_metadata(&ctx.workspace_root).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok(json!({ "status": status, "entries": entries }))
+        }
+        "recon_auth_status" => {
+            let status = vault_status(&ctx.workspace_root).map_err(|e| e.to_string())?;
+            let tokens = TokenStore::open(&ctx.workspace_root)
+                .list_meta()
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "providers": status.providers,
+                "oauth_profiles": tokens
+            }))
+        }
         _ => Err(format!("Unknown tool `{name}`")),
     }
 }
@@ -1533,6 +1577,22 @@ fn tool_definitions() -> Value {
                     "inspect_only": { "type": "boolean", "default": false },
                     "env": { "type": "string" }
                 }
+            }
+        },
+        {
+            "name": "recon_vault_list",
+            "description": "Inspect encrypted .recon.secrets.age status and Zero-Plaintext metadata (keys, allowed_hosts, fingerprints — never raw secrets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "recon_auth_status",
+            "description": "Report secret provider readiness (age, .env, op, OS keychain) and Zero-Plaintext OAuth 2.0 token profile metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         }
     ])
