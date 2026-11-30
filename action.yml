@@ -8,9 +8,9 @@ branding:
 
 inputs:
   version:
-    description: 'Recon release tag to download (e.g. v0.3.1 or latest).'
+    description: 'Recon release tag to download (e.g. v0.3.2 or latest).'
     required: false
-    default: 'v0.3.1'
+    default: 'v0.3.2'
   workspace:
     description: 'Path to the Recon workspace directory containing `.recon.toml`.'
     required: false
@@ -85,7 +85,7 @@ runs:
       run: |
         set -euo pipefail
 
-        TAG="${INPUT_VERSION:-v0.3.1}"
+        TAG="${INPUT_VERSION:-v0.3.2}"
         if [ "${TAG}" = "latest" ]; then
           AUTH_HEADER=()
           if [ -n "${GITHUB_TOKEN:-}" ]; then

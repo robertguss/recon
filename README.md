@@ -61,18 +61,14 @@ cargo install --path crates/recon-cli
 brew install https://github.com/robertguss/recon/releases/latest/download/recon.rb
 ```
 
-Native Tauri v2 Desktop installers for **macOS & Linux** (`.dmg`, `.AppImage`, `.deb`, `.rpm`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/robertguss/recon/releases). Since macOS `.dmg` builds are not notarized yet, clear the quarantine attribute once after dragging into `/Applications`:
-
-```bash
-xattr -cr /Applications/Recon.app
-```
+Native Tauri v2 Desktop installers for **macOS & Linux** (signed and Apple-notarized `.dmg`, plus `.AppImage`, `.deb`, `.rpm`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/robertguss/recon/releases).
 
 ---
 
 ## GitHub Actions CI Drop-In
 
 ```yaml
-- uses: robertguss/recon@v0.3.1
+- uses: robertguss/recon@v0.3.2
   with:
     env: staging
     mode: both

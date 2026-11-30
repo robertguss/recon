@@ -3996,7 +3996,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "recon-airlock"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "hmac 0.13.0",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "recon-auth"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -4035,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "recon-contracts"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "indexmap 2.14.2",
@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "recon-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "recon-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "recon-server",
@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "recon-flight"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "recon-airlock",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "recon-lab"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "hdrhistogram",
@@ -4123,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "recon-proto"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "recon-proxy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "bytes",
@@ -4175,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "recon-scan"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ignore",
  "recon-core",
@@ -4195,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "recon-script"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -4210,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "recon-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4241,7 +4241,7 @@ dependencies = [
 
 [[package]]
 name = "recon-wire"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "brotli",
