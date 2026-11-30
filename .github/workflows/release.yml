@@ -135,9 +135,110 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
+      - name: Prepare macOS signing & notarization
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -n "$APPLE_API_KEY" ] && [ -n "$APPLE_API_ISSUER" ] && [ -n "$APPLE_API_KEY_P8" ]; then
+            KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+            if printf '%s' "$APPLE_API_KEY_P8" | grep -q 'BEGIN PRIVATE KEY'; then
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_PATH"
+            else
+              printf '%s' "$APPLE_API_KEY_P8" | tr -d '[:space:]' | base64 --decode > "$KEY_PATH"
+            fi
+            chmod 600 "$KEY_PATH"
+            echo "APPLE_API_KEY_PATH=${KEY_PATH}" >> "$GITHUB_ENV"
+          fi
+
       - name: Build Tauri v2 Desktop installers
         working-directory: apps/desktop/src-tauri
-        run: cargo tauri build
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [ "${RUNNER_OS}" != "macOS" ] || [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
+          else
+            APPLE_CERTIFICATE="$(printf '%s' "$APPLE_CERTIFICATE" | tr -d '[:space:]')"
+            export APPLE_CERTIFICATE
+            for var in APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH; do
+              [ -z "${!var:-}" ] && unset "$var"
+            done
+          fi
+          cargo tauri build
+
+      - name: Notarize, staple, and verify macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_API_KEY:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ] || [ -z "${APPLE_API_KEY_PATH:-}" ]; then
+            echo "Skipping DMG notarization (Apple signing/notarization secrets not configured)."
+            exit 0
+          fi
+
+          APP_PATH="apps/desktop/src-tauri/target/release/bundle/macos/Recon.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+
+          shopt -s nullglob
+          DMGS=(apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -eq 0 ]; then
+            echo "No .dmg bundle found to notarize." >&2
+            exit 1
+          fi
+
+          for dmg in "${DMGS[@]}"; do
+            echo "Verifying DMG signature: $dmg"
+            codesign --verify --verbose=2 "$dmg"
+
+            echo "Submitting DMG for Apple notarization: $dmg"
+            RESULT_JSON="$(xcrun notarytool submit "$dmg" \
+              --key "$APPLE_API_KEY_PATH" \
+              --key-id "$APPLE_API_KEY" \
+              --issuer "$APPLE_API_ISSUER" \
+              --wait \
+              --output-format json)"
+            echo "$RESULT_JSON"
+
+            STATUS="$(printf '%s' "$RESULT_JSON" | jq -r '.status // empty')"
+            SUBMISSION_ID="$(printf '%s' "$RESULT_JSON" | jq -r '.id // empty')"
+
+            if [ "$STATUS" != "Accepted" ]; then
+              echo "Notarization failed with status: ${STATUS}" >&2
+              if [ -n "$SUBMISSION_ID" ]; then
+                xcrun notarytool log "$SUBMISSION_ID" \
+                  --key "$APPLE_API_KEY_PATH" \
+                  --key-id "$APPLE_API_KEY" \
+                  --issuer "$APPLE_API_ISSUER" || true
+              fi
+              exit 1
+            fi
+
+            echo "Stapling and validating notarization ticket: $dmg"
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+
+      - name: Clean up temporary Apple API key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${APPLE_API_KEY_PATH:-}" ] && [ -f "$APPLE_API_KEY_PATH" ]; then
+            rm -f "$APPLE_API_KEY_PATH"
+          fi
 
       - name: Collect desktop installer bundles
         shell: bash
